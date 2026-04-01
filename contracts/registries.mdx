@@ -1,0 +1,249 @@
+---
+title: "StealthRegistry & ASPRegistry"
+description: "Reference for the two supporting registry contracts in Sable V2: StealthRegistry for privacy key lookup and ASPRegistry for association set compliance root management."
+---
+
+Sable V2 uses two lightweight registry contracts alongside `ShieldedPoolV5`. `StealthRegistry` enables encrypted note delivery by storing public keys on-chain. `ASPRegistry` allows the curator to publish compliance subset roots that the pool checks during proof verification.
+
+<Tabs>
+  <Tab title="StealthRegistry">
+
+## StealthRegistry
+
+**Address:** `0x4d92ec179fb61372b5cce17600bb9730d4672138dd89297fa7b55bb570bc01c`
+
+`StealthRegistry` maps StarkNet addresses to a pair of cryptographic public keys used for stealth note delivery. Before you can receive shielded notes from other users, your address must be registered here.
+
+### How it fits into note delivery
+
+When a sender initiates a shielded transfer to you:
+
+1. The sender's client calls `get_keys(your_address)` to retrieve your `(spending_pubkey, viewing_pubkey)`.
+2. The client performs ECDH on the Stark curve using your `viewing_pubkey` and a fresh ephemeral key pair.
+3. The note data is encrypted with the resulting shared secret (NaCl XSalsa20-Poly1305).
+4. The `encrypted_output` and `ephemeral_pubkey` are passed to `transact()` and emitted in the `NewCommitment` event.
+5. Your client scans `NewCommitment` events and trial-decrypts each one using your `viewing_pubkey`. A successful decryption reveals an incoming note.
+
+### Interface
+
+```cairo
+#[starknet::interface]
+pub trait IStealthRegistry<TContractState> {
+    fn register(ref self: TContractState, spending_pubkey: u256, viewing_pubkey: u256);
+    fn get_keys(self: @TContractState, user: ContractAddress) -> (u256, u256);
+    fn is_registered(self: @TContractState, user: ContractAddress) -> bool;
+}
+```
+
+### `register(spending_pubkey, viewing_pubkey)`
+
+Registers your privacy keys against the caller's address. Call this once after deriving your keypair from your wallet signature.
+
+```cairo
+fn register(ref self: ContractState, spending_pubkey: u256, viewing_pubkey: u256)
+```
+
+**Reverts if:**
+- `spending_pubkey == 0` — `'Registry: zero spending key'`
+- `viewing_pubkey == 0` — `'Registry: zero viewing key'`
+
+Emits a `KeysRegistered` event:
+
+```cairo
+pub struct KeysRegisteredEvent {
+    #[key]
+    pub user: ContractAddress,
+    pub spending_pubkey: u256,
+    pub viewing_pubkey: u256,
+}
+```
+
+You can call `register` again to rotate your keys. The new values overwrite the previous entry.
+
+### `get_keys(user) → (spending_pubkey, viewing_pubkey)`
+
+Returns the registered key pair for `user`. Reverts with `'Registry: not registered'` if the address has not yet called `register`.
+
+```cairo
+fn get_keys(self: @ContractState, user: ContractAddress) -> (u256, u256)
+```
+
+### `is_registered(user) → bool`
+
+Returns `true` if `user` has previously called `register`. Use this to check before initiating a transfer — if the recipient is unregistered you cannot deliver the note on-chain.
+
+```cairo
+fn is_registered(self: @ContractState, user: ContractAddress) -> bool
+```
+
+### Calling from TypeScript
+
+The following snippet shows how the Sable client looks up a recipient's stealth keys before building a transfer proof.
+
+```typescript
+import { RpcProvider } from "starknet";
+import { STEALTH_REGISTRY } from "@/lib/constants";
+
+const STEALTH_REGISTRY_ABI = [
+  {
+    type: "function",
+    name: "get_keys",
+    inputs: [{ name: "user", type: "core::starknet::contract_address::ContractAddress" }],
+    outputs: [{ type: "(core::integer::u256, core::integer::u256)" }],
+    state_mutability: "view",
+  },
+  {
+    type: "function",
+    name: "is_registered",
+    inputs: [{ name: "user", type: "core::starknet::contract_address::ContractAddress" }],
+    outputs: [{ type: "core::bool" }],
+    state_mutability: "view",
+  },
+] as const;
+
+async function lookupStealthKeys(userAddress: string) {
+  const provider = new RpcProvider({ nodeUrl: process.env.NEXT_PUBLIC_STARKNET_RPC });
+
+  // Check registration before attempting key lookup
+  const isRegistered = await provider.callContract({
+    contractAddress: STEALTH_REGISTRY,
+    entrypoint: "is_registered",
+    calldata: [userAddress],
+  });
+  if (isRegistered[0] === "0x0") return null;
+
+  const keys = await provider.callContract({
+    contractAddress: STEALTH_REGISTRY,
+    entrypoint: "get_keys",
+    calldata: [userAddress],
+  });
+
+  return {
+    spendingPubkey: "0x" + BigInt(keys[0]).toString(16),
+    viewingPubkey:  "0x" + BigInt(keys[2]).toString(16),
+  };
+}
+```
+
+<Note>
+  The response from `get_keys` returns each `u256` as two `felt252` words (low and high 128 bits). `keys[0]` and `keys[2]` are the low words of `spending_pubkey` and `viewing_pubkey` respectively.
+</Note>
+
+  </Tab>
+  <Tab title="ASPRegistry">
+
+## ASPRegistry
+
+**Address:** `0x28710c0f81594d75e3a4ed46ce13a151a03f1e37618245db2ed7e590e4446a2`
+
+`ASPRegistry` is a standalone root-history contract used by the curator to publish and track ASP compliance subset roots. It maintains a 30-entry ring buffer of historical roots with `is_valid_root` for lookups.
+
+<Note>
+  `ShieldedPoolV5` does **not** read from `ASPRegistry` directly. Instead, the curator calls `ShieldedPoolV5.set_asp_root(root)` to update the pool's internal `asp_root` storage. `ASPRegistry` serves as a transparent on-chain audit log of all published roots, useful for off-chain clients building subset proofs.
+</Note>
+
+### What the ASP is
+
+The ASP (Association Set Provider) is an off-chain service operated by the Sable curator. It maintains a sub-tree of the main commitment tree containing only deposits that have been reviewed and approved for compliance purposes — based on the association set framework described in Buterin et al. 2023 ("Blockchain Privacy and Regulatory Compliance").
+
+When a user withdraws, their Groth16 proof contains two Merkle inclusion proofs:
+- One proving their input note exists in the **full** commitment tree (`proof_root`).
+- One proving their input note exists in the **ASP subset** tree (`proof_subset_root`).
+
+The pool checks `proof_subset_root == asp_root`. This lets users demonstrate compliance without revealing which specific note they are spending.
+
+### Permissive mode
+
+When `asp_enabled` is `false` on `ShieldedPoolV5`, the subset root check is skipped entirely. In this mode the pool accepts any valid proof regardless of `proof_subset_root`. This is the default at deployment.
+
+When the ASP is active but you want to build a proof that passes for any deposit (e.g. your own deposit pre-dates the ASP), set `subsetRoot = mainTreeRoot` in your circuit inputs. The circuit supports this because the subset tree can equal the full tree.
+
+### Interface
+
+```cairo
+#[starknet::interface]
+pub trait IASPRegistry<TContractState> {
+    fn update_root(ref self: TContractState, new_root: u256);
+    fn current_root(self: @TContractState) -> u256;
+    fn is_valid_root(self: @TContractState, root: u256) -> bool;
+    fn total_updates(self: @TContractState) -> u32;
+}
+```
+
+### `update_root(new_root)`
+
+Owner-only. Publishes a new compliance subset root and adds it to the 30-entry history ring buffer.
+
+```cairo
+fn update_root(ref self: ContractState, new_root: u256)
+```
+
+Reverts with `'ASP: not owner'` if called by anyone other than the contract owner.
+
+Emits a `RootUpdated` event:
+
+```cairo
+pub struct RootUpdatedEvent {
+    #[key]
+    pub index: u32,       // Sequential update count
+    pub root: u256,       // New subset root
+    pub timestamp: u64,   // Block timestamp of the update
+}
+```
+
+### `current_root() → u256`
+
+Returns the most recently published compliance subset root.
+
+```cairo
+fn current_root(self: @ContractState) -> u256
+```
+
+Returns `0` if no root has been published yet (initial state).
+
+### `is_valid_root(root) → bool`
+
+Returns `true` if `root` appears in the ring buffer of the last 30 published roots. Returns `false` for `root == 0`.
+
+```cairo
+fn is_valid_root(self: @ContractState, root: u256) -> bool
+```
+
+This mirrors the same root-history mechanism used by `ShieldedPoolV5` for its main Merkle tree, allowing a short window for proofs to be generated against slightly stale ASP roots without being invalidated.
+
+### `total_updates() → u32`
+
+Returns the total number of times `update_root` has been called.
+
+```cairo
+fn total_updates(self: @ContractState) -> u32
+```
+
+### Reading the current ASP root from TypeScript
+
+```typescript
+import { RpcProvider } from "starknet";
+import { ASP_REGISTRY } from "@/lib/constants";
+
+async function getCurrentAspRoot(): Promise<bigint> {
+  const provider = new RpcProvider({ nodeUrl: process.env.NEXT_PUBLIC_STARKNET_RPC });
+
+  const result = await provider.callContract({
+    contractAddress: ASP_REGISTRY,
+    entrypoint: "current_root",
+    calldata: [],
+  });
+
+  // u256 returned as [low_felt, high_felt]
+  const low  = BigInt(result[0]);
+  const high = BigInt(result[1]);
+  return low + (high << 128n);
+}
+```
+
+<Info>
+  The Sable client's `association.ts` builds the ASP subset Merkle tree from `RootUpdated` events and uses the current root when generating proofs. If `asp_enabled` is `false`, it passes the main tree root as the subset root.
+</Info>
+
+  </Tab>
+</Tabs>

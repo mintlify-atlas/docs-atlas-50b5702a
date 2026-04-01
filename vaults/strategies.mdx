@@ -1,0 +1,300 @@
+---
+title: "Vault Strategies"
+description: "A detailed breakdown of all six primary WBTC yield strategies — mechanics, risk levels, external protocol dependencies, and contract addresses."
+---
+
+Sable deploys six ERC-4626 vaults on StarkNet Mainnet, each implementing a distinct yield strategy. Risk increases with strategy complexity: Sentinel is the simplest single-protocol lend, while Apex combines leverage, LP fees, and staking in one vault.
+
+<Note>
+  APYs shown in the UI are computed live from Vesu and DefiLlama APIs. Historical performance charts are available for strategies backed by a tracked DefiLlama pool (Citadel, Trident, Apex).
+</Note>
+
+---
+
+## Sentinel
+
+**Risk level 1 — Low**
+
+<Tabs>
+  <Tab title="Overview">
+    Sentinel is the safest vault. WBTC deposits are supplied directly to the **Vesu PRIME lending pool** as collateral with zero debt opened. Yield comes from two sources:
+
+    - **WBTC supply APY** — interest paid by borrowers in the PRIME pool.
+    - **BTCFi STRK rewards** — bonus STRK incentives distributed by the Vesu BTCFi programme.
+
+    There is no leverage, no borrowing, and no swapping. The only risk is Vesu smart-contract risk and pool utilisation drops that temporarily reduce APY.
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Source |
+    |---|---|
+    | WBTC Supply APY | Vesu PRIME pool (live borrower interest) |
+    | BTCFi STRK Rewards | Vesu BTCFi incentive programme |
+
+    ```
+    Net APY = supplyApy + btcFiApr
+    ```
+
+    The vault calls `modify_position` on the Vesu singleton with zero debt to supply WBTC as pure collateral.
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x04ec7fdb1679450fb88eae9facc439a46be4ddeba628211e269a7467f6e0971b` |
+    | Share token symbol | `yvBTC-SENT` |
+    | Underlying asset | WBTC |
+    | Vesu pool | PRIME (`0x0451fe483d5921a2919ddd81d0de6696669bccdacd859f72a4fba7656b97c3b5`) |
+    | Strategy type | `lending` |
+  </Tab>
+</Tabs>
+
+---
+
+## Citadel
+
+**Risk level 2 — Low-Med**
+
+<Tabs>
+  <Tab title="Overview">
+    Citadel adds one step of complexity over Sentinel by first staking WBTC through **Endur** to obtain xWBTC (a liquid staking token), then supplying the xWBTC to the **Vesu Re7 xBTC pool**.
+
+    Yield sources:
+    - **Endur BTC liquid staking yield** — native staking rewards on the xWBTC token.
+    - **BTCFi STRK rewards** — incentives for xWBTC supplied to Vesu Re7 xBTC.
+
+    Risk is slightly higher than Sentinel because xWBTC introduces Endur smart-contract risk on top of Vesu risk. There is still no borrowed debt.
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Source |
+    |---|---|
+    | Endur BTC Staking Yield | Endur liquid staking APR (live from DefiLlama `867e3e6b`) |
+    | BTCFi STRK Rewards | Vesu Re7 xBTC incentive programme |
+
+    ```
+    Net APY = stakingApr + btcFiRewards
+    ```
+
+    Historical performance tracks the Endur pool chart from DefiLlama.
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x077ad8d0fe4b946cedc02eb8eb61a64e85bcde802a83e879e8c68fed8b9b130e` |
+    | Underlying asset | WBTC |
+    | Protocols used | Endur → Vesu Re7 xBTC |
+    | Strategy type | `dual_lending` |
+  </Tab>
+</Tabs>
+
+---
+
+## Trident
+
+**Risk level 3 — Medium**
+
+<Tabs>
+  <Tab title="Overview">
+    Trident uses a **3× recursive leverage loop** on top of the Citadel strategy. WBTC is staked on Endur for xWBTC, supplied to Vesu Re7 xBTC as collateral, and then WBTC is borrowed back and re-staked — repeated for three cycles at a 70% LTV per cycle.
+
+    This amplifies the Endur staking yield by a leverage factor **L ≈ 2.16×** while also multiplying BTCFi STRK rewards. The borrow cost (WBTC APR) is subtracted from the gross yield.
+
+    ```
+    L = (1 - LTV^3) / (1 - LTV)  ≈ 2.16  (LTV = 0.70, loops = 3)
+
+    Net APY = (stakingApr × L) - (borrowApr × (L - 1)) + (btcFiApr × L)
+    ```
+
+    Risk increases because a sustained drop in BTC price or a spike in WBTC borrow APR can compress yield or approach the liquidation threshold.
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Formula |
+    |---|---|
+    | Amplified Staking Yield | `stakingApr × L` |
+    | Amplified BTCFi Rewards | `btcFiApr × L` |
+    | WBTC Borrow Cost | `borrowApr × (L - 1)` (subtracted) |
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x058aadc9db62700de03d89a7c8f2952851d94e75f854cc6a340ef92d00cd3fb8` |
+    | Underlying asset | WBTC |
+    | Protocols used | Endur, Vesu Re7 xBTC |
+    | Strategy type | `lp_provision` |
+    | Target LTV | 70% per loop |
+    | Loops | 3 |
+  </Tab>
+</Tabs>
+
+---
+
+## DeltaNeutral
+
+**Risk level 4 — Med-High**
+
+<Tabs>
+  <Tab title="Overview">
+    DeltaNeutral earns a **yield spread** between WBTC collateral returns and USDC borrowing costs. WBTC is supplied to Vesu Re7 xBTC as collateral, USDC is borrowed at 50% LTV, and the borrowed USDC is deployed to earn additional stablecoin yield on the Vesu PRIME pool.
+
+    The position is *delta-neutral* in the sense that the BTC price exposure is long, but a portion of the position is offset by borrowing against it — net BTC exposure is real but leveraged debt means a large price drop can trigger liquidation.
+
+    ```
+    LTV = 0.50
+
+    Net APY = (btcSupplyApy + btcFiApr)
+            - (usdcBorrowApr × LTV)
+            + (usdcSupplyApy × LTV)
+    ```
+
+    Shielded pools for this vault use V4 Groth16 proofs with denominations from 0.00036 BTC to 0.00144 BTC.
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Formula |
+    |---|---|
+    | BTC Supply + BTCFi | `supplyApy + btcFiApr` |
+    | USDC Borrow Cost | `usdcBorrowApr × 0.50` (subtracted) |
+    | USDC Deployment Yield | `usdcSupplyApy × 0.50` |
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x06c8779ee7ed14b35ac5c6eae5dc721cc3e8104a65ffef4b5252babc407a1012` |
+    | Underlying asset | WBTC |
+    | Protocols used | Vesu Re7 xBTC (collateral), Vesu PRIME (USDC yield) |
+    | Strategy type | `delta_neutral` |
+    | Target LTV | 50% |
+  </Tab>
+</Tabs>
+
+---
+
+## Turbo
+
+**Risk level 5 — High**
+
+<Tabs>
+  <Tab title="Overview">
+    Turbo is the highest-risk single-strategy vault. It runs a **recursive WBTC leverage loop** using AVNU as the swap router: WBTC is supplied to Vesu Re7 xBTC, USDC is borrowed, swapped back to WBTC via AVNU, and re-supplied — three times at 70% LTV per cycle.
+
+    This amplifies WBTC lending APY by the same **L ≈ 2.16×** factor as Trident, but the borrow cost is USDC borrow APR (which is typically higher than WBTC borrow APR). Because the loop involves a token swap at each cycle, AVNU swap slippage and execution timing add additional risk.
+
+    ```
+    L = (1 - LTV^3) / (1 - LTV)  ≈ 2.16  (LTV = 0.70, loops = 3)
+
+    Net APY = (supplyApy × L) - (usdcBorrowApr × (L - 1)) + (btcFiApr × L)
+    ```
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Formula |
+    |---|---|
+    | Amplified WBTC Supply Yield | `supplyApy × L` |
+    | Amplified BTCFi Rewards | `btcFiApr × L` |
+    | USDC Borrow Cost | `usdcBorrowApr × (L - 1)` (subtracted) |
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x05f3d02005027296ccfb90574544b941d9ddc55c673e6fe0e92cb6f07e68d1f7` |
+    | Underlying asset | WBTC |
+    | Protocols used | Vesu Re7 xBTC, AVNU (swap router) |
+    | AVNU router | `0x04270219d365d6b017231b52e92b3fb5d7c8378b05e9abc97724537a80e93b0f` |
+    | Strategy type | `leverage_loop` |
+    | Target LTV | 70% per loop |
+    | Loops | 3 |
+  </Tab>
+</Tabs>
+
+<Warning>
+  Turbo and Apex are complex, multi-protocol, leveraged strategies. Unexpected market conditions — including a sharp BTC price drop, extreme borrow rate spikes, or protocol failures on Vesu or AVNU — can result in partial or full loss of deposited capital through liquidation.
+</Warning>
+
+---
+
+## Apex
+
+**Risk level 5 — High**
+
+<Tabs>
+  <Tab title="Overview">
+    Apex is the most complex vault. It targets **maximum yield** by combining three sub-strategies with fixed capital weights:
+
+    | Sub-strategy | Weight | Protocols |
+    |---|---|---|
+    | Leveraged WBTC lending (3× loop) | 40% | Vesu Re7 xBTC |
+    | Ekubo WBTC/ETH concentrated LP | 35% | Ekubo |
+    | Endur BTC liquid staking | 25% | Endur |
+
+    ```
+    L = 1.75  (LTV = 0.50, loops = 3)
+
+    lendingApy  = 0.40 × ((supplyApy + btcFiApr) × L - usdcBorrowApr × (L - 1))
+    lpApy       = 0.35 × ekuboWbtcEthApy
+    stakingApy  = 0.25 × endurBtcApy
+
+    Net APY = lendingApy + lpApy + stakingApy
+    ```
+
+    Because three external protocols are involved, Apex carries the combined smart-contract risk of all of them. The LP component also introduces impermanent loss risk on the WBTC/ETH pair.
+  </Tab>
+  <Tab title="Strategy Breakdown">
+    | Component | Weight | APY Source |
+    |---|---|---|
+    | Leveraged Lending 3× Loop | 40% | Vesu Re7 xBTC (lending + BTCFi) |
+    | Ekubo WBTC/ETH LP | 35% | DefiLlama `d7fd5fb4` |
+    | Endur BTC Staking | 25% | DefiLlama `867e3e6b` |
+  </Tab>
+  <Tab title="Contract">
+    | Field | Value |
+    |---|---|
+    | Contract address | `0x071eb7fc3a912c0ee85b1dc795e29fd77ff4203a33384a1171dd4fcb7c7b3df9` |
+    | Underlying asset | WBTC |
+    | Protocols used | Vesu Re7 xBTC, Ekubo, Endur |
+    | Strategy type | `multi_strategy` |
+    | Target LTV (lending leg) | 50% |
+    | Leverage (lending leg) | 1.75× |
+  </Tab>
+</Tabs>
+
+---
+
+## External Protocol Reference
+
+| Protocol | Role in Sable Vaults | URL |
+|---|---|---|
+| **Vesu** | Lending pools (PRIME, Re7 xBTC, Re7 USDC Core) | vesu.xyz |
+| **Ekubo** | Concentrated liquidity LP (Apex only) | ekubo.org |
+| **Endur** | BTC liquid staking → xWBTC (Citadel, Trident, Apex) | endur.fi |
+| **AVNU** | On-chain swap router for leverage loops (Turbo) | avnu.fi |
+| **Pragma** | Oracle — BTC/USD price feed used by DCA strategy | — |
+| **Nostra** | CDP manager and debt tokens (CDP strategy) | nostra.finance |
+
+---
+
+## Choosing a Strategy
+
+<Accordion title="I want to hold BTC and earn passively with minimal complexity">
+  Use **Sentinel**. Single protocol, no debt, no leverage. Your WBTC earns lending APY plus BTCFi STRK rewards with the lowest possible smart-contract surface area.
+</Accordion>
+
+<Accordion title="I want more yield than Sentinel but still low risk">
+  Use **Citadel**. Adding Endur liquid staking on top of Vesu gives a higher yield floor without opening a debt position. The main trade-off is an extra protocol dependency (Endur).
+</Accordion>
+
+<Accordion title="I'm comfortable with leverage and want amplified BTC yield">
+  Use **Trident**. The looped staking strategy amplifies both yield and STRK rewards by ~2×, with the borrow cost limited to WBTC APR which historically remains low.
+</Accordion>
+
+<Accordion title="I want yield from both BTC and stablecoin rates">
+  Use **DeltaNeutral**. The BTC/USDC spread strategy harvests both WBTC supply APY and USDC lending yield while keeping a single debt position at a conservative 50% LTV.
+</Accordion>
+
+<Accordion title="I want maximum possible yield and accept high risk">
+  Use **Apex**. It blends three independent yield sources — leveraged lending, LP fees, and staking — to target the highest blended APY. Only suitable if you understand the risks of each sub-strategy.
+</Accordion>
+
+<CardGroup cols={2}>
+  <Card title="Vaults Overview" icon="vault" href="/vaults/overview">
+    How vault shares work, the ERC-4626 interface, and how shares integrate with shielded notes.
+  </Card>
+  <Card title="DCA & CDP Strategies" icon="arrows-rotate" href="/vaults/dca-cdp">
+    The two advanced auxiliary strategies — Mayer Multiple DCA and WBTC-backed CDP.
+  </Card>
+</CardGroup>

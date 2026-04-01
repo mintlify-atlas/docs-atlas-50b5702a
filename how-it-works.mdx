@@ -1,0 +1,100 @@
+---
+title: "How It Works"
+description: "A user-facing explanation of Sable's UTXO privacy model, Groth16 ZK proofs, relayer submission, and how deposit-withdrawal unlinkability is achieved."
+---
+
+Sable achieves privacy through a combination of zero-knowledge proofs, a UTXO note model, and a relayer that submits transactions on your behalf. This page explains the full flow in plain terms.
+
+## The UTXO note model
+
+Every shielded balance in Sable is represented as a **note** — a cryptographic commitment that encodes an amount and your spending public key. Notes are not accounts; they are discrete objects you own and spend.
+
+When you deposit BTC, you receive a note. When you transfer or withdraw, you **spend** existing notes and create new ones. The pool never knows which note belonged to which deposit.
+
+A note's commitment is computed as:
+
+```
+commitment = Poseidon(Poseidon(amount, spendingPubkey), blinding)
+```
+
+The `blinding` factor is a random value you generate. Without it, the commitment cannot be reversed. All commitments are inserted into a depth-20 Merkle tree on-chain, giving a capacity of 1,048,576 deposits in a single unified pool.
+
+## The four operations
+
+<CardGroup cols={2}>
+  <Card title="Deposit" icon="arrow-down-to-line">
+    You approve WBTC. The pool creates a new note for your amount, deposits WBTC into a yield vault, and inserts the commitment into the Merkle tree. Two dummy input notes are used since you have no prior balance.
+  </Card>
+  <Card title="Transfer" icon="arrow-right-arrow-left">
+    You spend one or two existing notes and create a new note for the recipient (using their public key) plus a change note for yourself. No tokens move — only Merkle tree state changes.
+  </Card>
+  <Card title="Withdraw" icon="arrow-up-right-from-square">
+    You spend a note and specify a recipient address. The pool redeems vault shares and sends WBTC to that address. A change note is created for any remaining balance.
+  </Card>
+  <Card title="Split / Merge" icon="code-branch">
+    Combine two notes into one, or split one note into two — all within the pool. This is just a transfer with yourself as recipient and different output amounts.
+  </Card>
+</CardGroup>
+
+## Zero-knowledge proofs
+
+Every operation requires a Groth16 ZK proof, generated in your browser in ~10–15 seconds. The proof convinces the pool contract that:
+
+1. You own the private key for each input note you are spending
+2. Each input note exists in the Merkle tree
+3. Each input note exists in the compliance subset tree (association sets)
+4. All amounts are within the valid range
+5. Value is conserved: inputs + public amount = outputs
+6. Nullifiers are unique — no double-spend within the transaction
+7. The proof is bound to specific external data (anti-frontrunning)
+
+The verifier learns **nothing** about which leaf you are spending. It only confirms that a valid note exists somewhere in the tree.
+
+<Note>
+  Proof generation happens entirely in your browser using `snarkjs`. No private data — your spending key, amounts, or blinding factors — is ever sent to a server.
+</Note>
+
+## Nullifiers prevent double-spending
+
+Each note has a unique **nullifier** derived from your private key and the note's position in the tree:
+
+```
+signature = Poseidon(Poseidon(privkey, commitment), pathIndices)
+nullifier  = Poseidon(Poseidon(commitment, pathIndices), signature)
+```
+
+When you spend a note, its nullifier is recorded on-chain. Attempting to spend the same note again produces the same nullifier and is rejected by the contract.
+
+## The relayer protects your identity
+
+After proof generation, the app sends the proof and encrypted note data to the **relayer API** — not to your wallet. The relayer calls `transact()` on the ShieldedPoolV5 contract, paying gas from its own account.
+
+This means:
+- Your wallet address never appears as the sender of the on-chain transaction
+- There is no on-chain link between your wallet and your pool activity
+- The relayer cannot see your private key, note amounts, or which leaf you spent
+
+## Yield accrues while funds are shielded
+
+Notes carry **ERC-4626 vault shares**, not raw WBTC. When you deposit, your WBTC is deposited into a yield vault (such as Vesu lending). The pool tracks shares — so as the vault earns yield, your note's redeemable value grows automatically.
+
+When you withdraw, the pool redeems your shares for the current WBTC value, which includes all accrued yield since deposit.
+
+## Stealth addresses for private transfers
+
+To send BTC to another user, you look up their **spending pubkey** and **viewing pubkey** from the StealthRegistry. You encrypt the note data (amount and blinding) using ECDH with their viewing key, then include the encrypted payload in the transaction.
+
+The recipient scans `NewCommitment` events, tries to decrypt each one with their viewing key, and verifies whether the recomputed commitment matches. If it does, they have found their note.
+
+## Privacy guarantees summary
+
+| Property | Mechanism |
+|---|---|
+| Deposit-withdrawal unlinkability | Groth16 ZK proof — verifier learns nothing about which leaf is spent |
+| Amount hiding | UTXO notes with random blinding — no fixed denominations |
+| Sender anonymity | Relayer submits all transactions — user address never on-chain |
+| Recipient privacy | Stealth addresses — ECDH-encrypted note delivery |
+| Compliance compatibility | Association sets — dual Merkle proof without identity reveal |
+| Yield while shielded | Notes carry vault shares — yield accrues automatically |
+| Large anonymity set | Depth-20 tree — 1,048,576 deposits in a single pool |
+| Double-spend prevention | On-chain nullifier tracking |

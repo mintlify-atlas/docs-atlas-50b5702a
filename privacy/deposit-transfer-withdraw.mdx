@@ -1,0 +1,301 @@
+---
+title: "Deposit, Transfer & Withdraw"
+description: "Step-by-step flows for shielding BTC into the pool, sending notes privately to another user, and withdrawing to a public address."
+---
+
+All three operations share the same on-chain entry point (`transact`) and the same ZK circuit. What distinguishes them is the value of `publicAmount` and the structure of input/output notes.
+
+<Note>
+  Proof generation runs entirely in the browser using snarkjs and takes approximately 15 seconds. The page will show "Generating ZK Proof..." during this time.
+</Note>
+
+The `extDataHash` commits to the recipient address and the gross amount moved out of the pool:
+
+```
+extDataHash = Poseidon(recipientAddress, amount + fee)
+```
+
+This hash is included as a public signal in the proof, binding the relayer's submission to the exact parameters you approved.
+
+<Tabs>
+  <Tab title="Deposit">
+    ## What it does
+
+    A deposit moves WBTC from your public wallet into the shielded pool. After the transaction is confirmed, the deposited amount exists only as an encrypted UTXO note stored in your browser and committed to the on-chain Merkle tree.
+
+    ## Step-by-step flow
+
+    <Steps>
+      <Step title="Approve WBTC transfer">
+        The pool contract is approved to pull `satsAmount` of WBTC from your wallet:
+
+        ```typescript
+        await account.execute([
+          {
+            contractAddress: assetAddress,   // WBTC token
+            entrypoint: "approve",
+            calldata: [poolAddress, satsAmount.toString(), "0"],
+          },
+        ]);
+        ```
+      </Step>
+
+      <Step title="Create output notes">
+        One real note is created for the deposit amount; one dummy (zero-value) note fills the second output slot required by the circuit:
+
+        ```typescript
+        const outputNote = await createNote(satsAmount, keypair.spendingPubkey);
+        const dummyOutput = await createDummyNote(keypair.spendingPubkey);
+        ```
+
+        Both dummy input notes are also created (the circuit always expects exactly 2 inputs and 2 outputs):
+
+        ```typescript
+        const dummyInput0 = await createDummyNote(keypair.spendingPubkey);
+        const dummyInput1 = await createDummyNote(keypair.spendingPubkey);
+        dummyInput0.index = 0;
+        dummyInput1.index = 1;
+        ```
+      </Step>
+
+      <Step title="Compute extDataHash">
+        The hash commits the caller's address and amount, preventing the relayer from altering either:
+
+        ```typescript
+        const extDataHash = await poseidonHash2(
+          BigInt(address),
+          satsAmount + fee
+        );
+        ```
+      </Step>
+
+      <Step title="Generate the ZK proof">
+        The circuit receives the on-chain Merkle root, both input and output notes, the spending key, and `publicAmount = satsAmount`:
+
+        ```typescript
+        const { proof, publicSignals } = await generateTransactionProof({
+          inputs: [dummyInput0, dummyInput1],
+          outputs: [outputNote, dummyOutput],
+          keypair,
+          mainTree,
+          subsetTree,
+          publicAmount: satsAmount,
+          extDataHash: extDataHash.toString(),
+        });
+        ```
+
+        This takes ~15 seconds.
+      </Step>
+
+      <Step title="Encrypt output notes">
+        Both output notes are encrypted to your own viewing key so you can later recover them by scanning:
+
+        ```typescript
+        const enc0 = encryptNote(keypair.viewingPubkey, outputNote.amount, BigInt(outputNote.blinding));
+        const enc1 = encryptNote(keypair.viewingPubkey, BigInt(0), BigInt(dummyOutput.blinding));
+        ```
+      </Step>
+
+      <Step title="Submit to relayer">
+        The proof, calldata, encrypted outputs, and ephemeral pubkeys are POSTed to `/api/relayer/transact`. The relayer pays gas and submits the transaction to StarkNet. No wallet signing is required at this step.
+      </Step>
+
+      <Step title="Store note locally">
+        After the relayer confirms submission, the output note is appended to `localStorage`:
+
+        ```typescript
+        const allNotes = loadNotes();
+        allNotes.push(outputNote);
+        saveNotes(allNotes);
+        ```
+      </Step>
+    </Steps>
+
+    ## What happens on-chain
+
+    The pool contract verifies the Groth16 proof, pulls `satsAmount` of WBTC from your wallet into the vault, and emits two `NewCommitment` events — one for each output note. The leaf indices are appended to the Merkle tree.
+  </Tab>
+
+  <Tab title="Transfer">
+    ## What it does
+
+    A transfer moves value between shielded notes with `publicAmount = 0`. No WBTC enters or leaves the pool on-chain. The recipient discovers the incoming note by scanning `NewCommitment` events and trial-decrypting with their viewing key.
+
+    ## Step-by-step flow
+
+    <Steps>
+      <Step title="Select input notes">
+        The `selectNotes` helper picks the smallest combination of unspent notes that covers the transfer amount. The circuit requires exactly two inputs; a zero-value dummy note fills the second slot if only one real note is needed.
+      </Step>
+
+      <Step title="Fetch the current Merkle tree">
+        All commitment events are fetched from the relayer and used to reconstruct the on-chain Merkle tree locally, so valid membership proofs can be computed for the input notes:
+
+        ```typescript
+        const mainTree = await buildTreeFromEvents(commitmentEvents);
+        const subsetTree = await buildTreeFromEvents(commitmentEvents);
+        ```
+      </Step>
+
+      <Step title="Create recipient and change notes">
+        Two output notes are created — one addressed to the recipient's `spendingPubkey`, one for any change back to yourself:
+
+        ```typescript
+        // recipient note uses recipient's spendingPubkey from StealthRegistry
+        const recipientNote = await createNote(amount, recipientSpendingPubkey);
+
+        // change note (or dummy if no change)
+        const changeNote = changeAmount > BigInt(0)
+          ? await createNote(changeAmount, keypair.spendingPubkey)
+          : await createDummyNote(keypair.spendingPubkey);
+        ```
+      </Step>
+
+      <Step title="Compute extDataHash">
+        For a transfer, the recipient is the pool address (no external BTC movement), and the net public amount is zero:
+
+        ```typescript
+        const extDataHash = await poseidonHash2(
+          BigInt(recipientAddress),
+          amount + fee
+        );
+        ```
+      </Step>
+
+      <Step title="Generate the ZK proof">
+        `publicAmount` is set to `0`, proving the sum of inputs equals the sum of outputs with no external flow:
+
+        ```typescript
+        const { proof, publicSignals } = await generateTransactionProof({
+          inputs: [input0, input1],
+          outputs: [recipientNote, changeNote],
+          keypair,
+          mainTree,
+          subsetTree,
+          publicAmount: BigInt(0),
+          extDataHash: extDataHash.toString(),
+        });
+        ```
+      </Step>
+
+      <Step title="Encrypt outputs and submit to relayer">
+        The recipient note is encrypted to the recipient's `viewingPubkey`; the change note is encrypted to your own `viewingPubkey`. Both ciphertexts are included in the relayer submission.
+      </Step>
+
+      <Step title="Mark inputs spent, store change note">
+        After confirmed submission, the spent input notes are marked in `localStorage`. If a change note was created, it is saved for future use.
+      </Step>
+    </Steps>
+
+    ## What happens on-chain
+
+    The contract verifies the proof with `publicAmount = 0` and appends two new `NewCommitment` events. No WBTC balance in the vault changes. The previous input commitments are invalidated via nullifier registration, preventing double-spending.
+  </Tab>
+
+  <Tab title="Withdraw">
+    ## What it does
+
+    A withdrawal proves ownership of one or more notes and redeems the corresponding vault shares, sending WBTC to a public recipient address. `publicAmount` is negative — value leaves the pool.
+
+    ## Step-by-step flow
+
+    <Steps>
+      <Step title="Select input notes">
+        Unspent notes are sorted by descending amount. The smallest combination covering `satsAmount` is selected:
+
+        ```typescript
+        const unspent = getUnspentNotes();
+        const selected = selectNotes(unspent, satsAmount);
+        if (!selected) throw new Error("Insufficient shielded balance");
+
+        const [input0, input1] = selected.inputs;
+        const changeAmount = selected.totalAmount - satsAmount;
+        ```
+      </Step>
+
+      <Step title="Fetch Merkle tree and relayer fee">
+        The full set of on-chain commitments is fetched and the Merkle tree is rebuilt locally. The relayer fee is also fetched:
+
+        ```typescript
+        const mainTree = await buildTreeFromEvents(commitmentEvents);
+        const subsetTree = await buildTreeFromEvents(commitmentEvents);
+
+        const { feeSats } = await fetchRelayerFee(poolAddress);
+        const fee = BigInt(feeSats);
+        ```
+      </Step>
+
+      <Step title="Create change note">
+        Any remaining balance after the withdrawal amount and fee becomes a new shielded change note:
+
+        ```typescript
+        const changeNote = changeAmount > BigInt(0)
+          ? await createNote(changeAmount, keypair.spendingPubkey)
+          : await createDummyNote(keypair.spendingPubkey);
+        ```
+      </Step>
+
+      <Step title="Compute extDataHash">
+        The hash commits to the recipient's public address and the gross amount leaving the pool (including the relayer fee):
+
+        ```typescript
+        const extDataHash = await poseidonHash2(
+          BigInt(recipientAddress),
+          satsAmount + fee
+        );
+        ```
+      </Step>
+
+      <Step title="Generate the ZK proof">
+        `publicAmount` is set to `-(satsAmount + fee)`. The circuit wraps negative values around the BN254 field size before hashing:
+
+        ```typescript
+        const { proof, publicSignals } = await generateTransactionProof({
+          inputs: [input0, input1],
+          outputs: [changeNote, dummyOutput],
+          keypair,
+          mainTree,
+          subsetTree,
+          publicAmount: -satsAmount - fee,
+          extDataHash: extDataHash.toString(),
+        });
+        ```
+      </Step>
+
+      <Step title="Submit to relayer">
+        The relayer receives the proof, the recipient address, the fee, and the encrypted change-note ciphertext. It submits the `transact` call to StarkNet.
+      </Step>
+
+      <Step title="Update local state">
+        The spent input notes are marked in `localStorage`. If a change note exists, it is saved:
+
+        ```typescript
+        markNoteSpent(input0.commitment);
+        markNoteSpent(input1.commitment);
+        if (changeAmount > BigInt(0)) {
+          const allNotes = loadNotes();
+          allNotes.push(changeNote);
+          saveNotes(allNotes);
+        }
+        ```
+      </Step>
+    </Steps>
+
+    ## What happens on-chain
+
+    The contract verifies the proof with a negative `publicAmount`, redeems the corresponding vault shares, and transfers the WBTC to the specified recipient address. A change commitment (if any) is appended to the Merkle tree.
+  </Tab>
+</Tabs>
+
+## Transaction status lifecycle
+
+The `useShieldedPoolV5` hook exposes a `status` object that progresses through these steps:
+
+| Step | Description |
+|---|---|
+| `idle` | No operation in progress |
+| `approving` | Waiting for wallet to sign the WBTC approval (deposit only) |
+| `proving` | Running the Groth16 prover (~15 seconds) |
+| `submitting` | POSTing to the relayer API |
+| `done` | Transaction confirmed by relayer |
+| `error` | An error occurred; check `status.message` for details |

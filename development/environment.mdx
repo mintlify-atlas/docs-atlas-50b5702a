@@ -1,0 +1,89 @@
+---
+title: "Environment variables"
+description: "Configure the required environment variables for running Sable locally, including the relayer key, StarkNet address, and RPC endpoint."
+---
+
+## Overview
+
+Sable uses three environment variables. Two are server-only secrets and one is exposed to the browser.
+
+Create a `.env.local` file in the project root:
+
+```bash
+CURATOR_PRIVATE_KEY=0x...
+CURATOR_ADDRESS=0x...
+NEXT_PUBLIC_STARKNET_RPC=https://rpc.starknet.lava.build
+```
+
+<Warning>
+  Never commit `.env.local` to version control. It contains a private key that controls the relayer account. Add `.env.local` to your `.gitignore` if it isn't there already.
+</Warning>
+
+## Variable reference
+
+### `CURATOR_PRIVATE_KEY`
+
+The private key of the StarkNet account used as the relayer (curator). The relayer submits all `transact()` calls on behalf of users so that the user's wallet address never appears as the transaction sender, preserving sender anonymity.
+
+```
+CURATOR_PRIVATE_KEY=0x013f0a...
+```
+
+This variable is **server-only**. It is read exclusively by the `/api/relayer/transact` route handler and is never sent to the browser.
+
+### `CURATOR_ADDRESS`
+
+The StarkNet address of the relayer account whose key is set in `CURATOR_PRIVATE_KEY`.
+
+```
+CURATOR_ADDRESS=0x000784...
+```
+
+Also **server-only**. Used alongside `CURATOR_PRIVATE_KEY` to construct the `Account` object in the relayer API route.
+
+### `NEXT_PUBLIC_STARKNET_RPC`
+
+The StarkNet JSON-RPC endpoint used by the browser client to read on-chain state (Merkle tree events, nullifier checks, registry lookups).
+
+```
+NEXT_PUBLIC_STARKNET_RPC=https://rpc.starknet.lava.build
+```
+
+Because the variable name begins with `NEXT_PUBLIC_`, Next.js inlines it into the browser bundle at build time. It is visible to anyone who inspects the page source — do not use this variable for secrets.
+
+<Info>
+  The default value (`https://rpc.starknet.lava.build`) is the Lava Network public endpoint for StarkNet mainnet. It works without an API key for moderate request volumes.
+</Info>
+
+## RPC endpoint options
+
+You can replace the default Lava endpoint with any StarkNet mainnet JSON-RPC provider.
+
+| Provider | Endpoint pattern | Notes |
+|---|---|---|
+| Lava Network | `https://rpc.starknet.lava.build` | Public, no key required |
+| Infura | `https://starknet-mainnet.infura.io/v3/<key>` | Requires a free Infura account |
+| Alchemy | `https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_7/<key>` | Higher rate limits |
+| BlastAPI | `https://starknet-mainnet.public.blastapi.io` | Public, no key required |
+
+For production use, prefer a dedicated endpoint with a private API key to avoid rate limiting when users are scanning `NewCommitment` events to discover incoming notes.
+
+## How to set up your `.env.local`
+
+<Steps>
+  <Step title="Generate or locate a relayer account">
+    You need a funded StarkNet mainnet account to act as the relayer. This can be an existing Argent or Braavos account. Extract its private key from the wallet or generate a new account with a tool like `starknet-devnet` for local testing.
+  </Step>
+  <Step title="Create the file">
+    In the root of the repository:
+
+    ```bash
+    CURATOR_PRIVATE_KEY=0x<your-relayer-private-key>
+    CURATOR_ADDRESS=0x<your-relayer-address>
+    NEXT_PUBLIC_STARKNET_RPC=https://rpc.starknet.lava.build
+    ```
+  </Step>
+  <Step title="Restart the dev server">
+    Next.js reads `.env.local` at startup. If you change any variable, stop and restart `npm run dev` for the changes to take effect.
+  </Step>
+</Steps>

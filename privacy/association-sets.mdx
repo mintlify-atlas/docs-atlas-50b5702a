@@ -1,0 +1,152 @@
+---
+title: "Association Sets"
+description: "How Sable uses dual Merkle proofs and an Association Set Provider (ASP) to let users demonstrate deposit compliance without revealing which deposit is theirs."
+---
+
+Association sets are a compliance mechanism introduced in Vitalik Buterin's 2023 paper on Privacy Pools. The core idea is that a user can prove their deposit belongs to a known-clean subset of all deposits — without revealing _which_ deposit it is.
+
+Sable implements this through a **dual Merkle proof**: every transaction proof attests to two trees simultaneously.
+
+## How dual Merkle proofs work
+
+The circuit accepts two independent Merkle roots as public inputs:
+
+- **`root`** — the main pool tree, containing every commitment ever deposited.
+- **`subsetRoot`** — the ASP subset tree, containing only commitments the Association Set Provider (ASP) considers compliant.
+
+For each input note, the circuit proves:
+
+1. The note's commitment exists at a known leaf index in the main tree (standard membership proof).
+2. The same leaf index is also present in the subset tree (association set membership proof).
+
+Because both proofs use the same leaf index, the circuit guarantees you are proving membership of the _same_ note in both trees — without revealing the index to any on-chain observer.
+
+## The Association Set Provider
+
+The ASP is an off-chain service that maintains a curated list of compliant deposit commitments. It exposes two endpoints used by the Sable frontend:
+
+```typescript
+export async function fetchASPCommitments(
+  aspEndpoint: string = "/api/asp"
+): Promise<bigint[]> {
+  const res = await fetch(aspEndpoint);
+  if (!res.ok) throw new Error("Failed to fetch ASP data");
+  const data = await res.json();
+  return (data.commitments as string[]).map((c: string) => BigInt(c));
+}
+
+export async function fetchASPRoot(
+  aspEndpoint: string = "/api/asp"
+): Promise<string> {
+  const res = await fetch(`${aspEndpoint}?root=true`);
+  if (!res.ok) throw new Error("Failed to fetch ASP root");
+  const data = await res.json();
+  return data.root;
+}
+```
+
+The ASP registry contract address is `0x28710c0f81594d75e3a4ed46ce13a151a03f1e37618245db2ed7e590e4446a2`.
+
+## Building the subset tree
+
+Two helper functions in `association.ts` build the subset tree from the ASP's commitment list:
+
+### Permissive subset (no filtering)
+
+`buildPermissiveSubsetTree` includes every commitment from the main tree, in order. The resulting `subsetRoot` equals the main `root`. This is the default when the ASP is disabled or no filtering is required:
+
+```typescript
+export async function buildPermissiveSubsetTree(
+  mainTreeCommitments: bigint[]
+): Promise<IncrementalMerkleTree> {
+  const tree = await IncrementalMerkleTree.create(TREE_DEPTH);
+  await tree.buildFromLeaves(mainTreeCommitments);
+  return tree;
+}
+```
+
+### Filtered subset (compliance mode)
+
+`buildFilteredSubsetTree` zeroes out any commitment at an excluded index. The excluded set is determined by the ASP — any deposit it considers non-compliant is replaced with `BigInt(0)`, which has no valid membership proof:
+
+```typescript
+export async function buildFilteredSubsetTree(
+  allCommitments: bigint[],
+  excludedIndices: Set<number>
+): Promise<IncrementalMerkleTree> {
+  const tree = await IncrementalMerkleTree.create(TREE_DEPTH);
+
+  const filteredCommitments = allCommitments.map((c, i) =>
+    excludedIndices.has(i) ? BigInt(0) : c
+  );
+
+  await tree.buildFromLeaves(filteredCommitments);
+  return tree;
+}
+```
+
+A note whose index was zeroed out cannot generate a valid subset membership proof, so its owner cannot transact through the pool while the ASP exclusion is in effect.
+
+## When the ASP is disabled
+
+In the current deposit flow (`use-shielded-pool-v5.ts`), both trees are built from the same set of commitments using `buildPermissiveSubsetTree`. The `subsetRoot` equals the `mainRoot`, and the subset proof is trivially satisfied. This mirrors the "permissive" case from the paper, where all deposits are considered clean by default.
+
+<Note>
+  When a filtered ASP is active, the `subsetRoot` passed to the circuit will differ from the `mainRoot`. The on-chain verifier checks both roots against the ones stored in the contract, so a proof generated with a stale or mismatched subset root will be rejected.
+</Note>
+
+## Privacy guarantee
+
+The association set mechanism separates two concerns:
+
+- **What you are proving**: that your deposit is a member of the compliant subset.
+- **What you are NOT revealing**: which specific deposit is yours.
+
+An on-chain observer sees only the two Merkle roots and the nullifier hash — the nullifier is computed from your private spending key and is unlinkable to your deposit without that key. A regulator or auditor can verify that the subset root corresponds to a published compliant set without learning your identity.
+
+## ASP integration flow
+
+```typescript
+import {
+  fetchASPCommitments,
+  buildFilteredSubsetTree,
+  buildPermissiveSubsetTree,
+} from "@/lib/privacy/association";
+import { buildTreeFromEvents } from "@/lib/privacy/merkle";
+
+async function prepareSubsetTree(commitmentEvents: Array<{ commitment: string; leafIndex: number }>) {
+  // Build main tree from all on-chain commitments
+  const mainTree = await buildTreeFromEvents(commitmentEvents);
+
+  // Fetch ASP's approved list
+  let subsetTree;
+  try {
+    const aspCommitments = await fetchASPCommitments("/api/asp");
+    // Determine which main-tree indices are NOT in the ASP list
+    const allBigInts = commitmentEvents
+      .sort((a, b) => a.leafIndex - b.leafIndex)
+      .map((e) => BigInt(e.commitment));
+
+    const aspSet = new Set(aspCommitments.map((c) => c.toString()));
+    const excludedIndices = new Set(
+      allBigInts
+        .map((c, i) => (!aspSet.has(c.toString()) ? i : -1))
+        .filter((i) => i >= 0)
+    );
+
+    subsetTree = await buildFilteredSubsetTree(allBigInts, excludedIndices);
+  } catch {
+    // ASP unreachable — fall back to permissive mode
+    const allBigInts = commitmentEvents
+      .sort((a, b) => a.leafIndex - b.leafIndex)
+      .map((e) => BigInt(e.commitment));
+    subsetTree = await buildPermissiveSubsetTree(allBigInts);
+  }
+
+  return { mainTree, subsetTree };
+}
+```
+
+<Warning>
+  If you generate a proof using a filtered `subsetTree` that does not include your note's leaf index, the proof will be valid locally but will fail on-chain because the contract validates the `subsetRoot`. Always verify your note's index is present in the subset tree before generating a proof.
+</Warning>

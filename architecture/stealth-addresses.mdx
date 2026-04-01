@@ -1,0 +1,256 @@
+---
+title: "Stealth Addresses"
+description: "How Sable V2 uses ECDH key exchange and NaCl encryption to deliver notes privately, based on the ERC-5564 stealth address pattern."
+---
+
+Sable V2 implements encrypted note delivery using the **ERC-5564 stealth address pattern**. Recipients register a pair of public keys on-chain. Senders derive a shared secret via ECDH and encrypt note data so that only the recipient can decrypt it — without any out-of-band communication.
+
+## Key types
+
+Each user holds two key pairs with distinct roles:
+
+| Key | Type | Purpose |
+|-----|------|---------|
+| `spendingPrivkey` | BN254 field element (hex) | Signs nullifiers; proves note ownership in ZK circuit |
+| `spendingPubkey` | BN254 field element (hex) | Stored on-chain; used by senders to address output notes |
+| `viewingPrivkey` | `Uint8Array` (32 bytes, X25519) | Decrypts incoming note ciphertext |
+| `viewingPubkey` | `Uint8Array` (32 bytes, X25519) | Stored on-chain; used by senders to encrypt note data |
+
+The `Keypair` interface in `keypair.ts`:
+
+```typescript
+export interface Keypair {
+  spendingPrivkey: string;
+  spendingPubkey: string;
+  viewingPrivkey: Uint8Array;
+  viewingPubkey: Uint8Array;
+}
+```
+
+## Key derivation
+
+Keys are derived deterministically from a SNIP-12 wallet signature. The user signs the message once; the same signature always produces the same keys.
+
+```typescript
+export async function deriveKeypair(
+  signatureR: string,
+  signatureS: string
+): Promise<Keypair> {
+  const rBig = BigInt(signatureR);
+  const sBig = BigInt(signatureS);
+
+  // Spending key: Poseidon over (r, s)
+  const spendingPrivkeyBig = await poseidonHash2(rBig, sBig);
+  const spendingPrivkey = "0x" + spendingPrivkeyBig.toString(16);
+
+  // Spending pubkey: Poseidon(privkey)
+  const spendingPubkeyBig = await poseidonHash1(spendingPrivkeyBig);
+  const spendingPubkey = "0x" + spendingPubkeyBig.toString(16);
+
+  // Viewing key: X25519 key derived from Poseidon(s, r)
+  const viewingSeedBig = await poseidonHash2(sBig, rBig);
+  const viewingSeedHex = viewingSeedBig.toString(16).padStart(64, "0");
+  const viewingPrivkey = hexToBytes(viewingSeedHex.slice(0, 64));
+
+  const viewingPubkey = nacl.scalarMult.base(viewingPrivkey);
+
+  return { spendingPrivkey, spendingPubkey, viewingPrivkey, viewingPubkey };
+}
+```
+
+The derivation message used to generate the signature is defined in `stealth.ts`:
+
+```typescript
+export const KEYPAIR_DERIVATION_MESSAGE = {
+  types: {
+    StarkNetDomain: [
+      { name: "name", type: "felt" },
+      { name: "version", type: "felt" },
+      { name: "chainId", type: "felt" },
+    ],
+    Message: [{ name: "action", type: "felt" }],
+  },
+  primaryType: "Message" as const,
+  domain: {
+    name: "Sable V2",
+    version: "1",
+    chainId: "0x534e5f4d41494e",
+  },
+  message: {
+    action: "sable-v2-derive-keys",
+  },
+};
+```
+
+<Warning>
+The viewing key seed uses the arguments in reversed order (`Poseidon(s, r)`) compared to the spending key (`Poseidon(r, s)`). This ensures the two keys are cryptographically independent.
+</Warning>
+
+## StealthRegistry contract
+
+Users register their public key pair in the `StealthRegistry` contract before they can receive shielded notes.
+
+**Address:** `0x4d92ec179fb61372b5cce17600bb9730d4672138dd89297fa7b55bb570bc01c`
+
+```cairo
+#[starknet::interface]
+pub trait IStealthRegistry<TContractState> {
+    fn register(ref self: TContractState, spending_pubkey: u256, viewing_pubkey: u256);
+    fn get_keys(self: @TContractState, user: ContractAddress) -> (u256, u256);
+    fn is_registered(self: @TContractState, user: ContractAddress) -> bool;
+}
+```
+
+`register` stores both keys mapped to `get_caller_address()` and emits a `KeysRegisteredEvent`. `get_keys` reverts if the address is not registered.
+
+The TypeScript client queries the registry via `stealth.ts`:
+
+```typescript
+export async function lookupStealthKeys(
+  registryAddress: string,
+  userAddress: string
+): Promise<{ spendingPubkey: string; viewingPubkey: string } | null> {
+  const provider = new RpcProvider({ nodeUrl: STARKNET_RPC });
+
+  const isRegistered = await provider.callContract({
+    contractAddress: registryAddress,
+    entrypoint: "is_registered",
+    calldata: [userAddress],
+  });
+  if (isRegistered[0] === "0x0") return null;
+
+  const keys = await provider.callContract({
+    contractAddress: registryAddress,
+    entrypoint: "get_keys",
+    calldata: [userAddress],
+  });
+  return {
+    spendingPubkey: "0x" + BigInt(keys[0]).toString(16),
+    viewingPubkey:  "0x" + BigInt(keys[2]).toString(16),
+  };
+}
+```
+
+## Note encryption
+
+When creating an output note for another user, the sender encrypts the note's `amount` and `blinding` using NaCl `box` (X25519-XSalsa20-Poly1305):
+
+```typescript
+export function encryptNote(
+  recipientViewingPubkey: Uint8Array,
+  amount: bigint,
+  blinding: bigint
+): { encrypted: Uint8Array; ephemeralPubkey: Uint8Array } {
+  const ephemeralKeypair = nacl.box.keyPair();
+
+  // Plaintext: amount (32 bytes) || blinding (32 bytes)
+  const plaintext = new Uint8Array(64);
+  plaintext.set(bigintToBytes32(amount),   0);
+  plaintext.set(bigintToBytes32(blinding), 32);
+
+  const nonce = nacl.randomBytes(24);
+  const encrypted = nacl.box(
+    plaintext,
+    nonce,
+    recipientViewingPubkey,
+    ephemeralKeypair.secretKey
+  );
+
+  // Pack: nonce (24 bytes) || ciphertext
+  const packed = new Uint8Array(24 + encrypted!.length);
+  packed.set(nonce, 0);
+  packed.set(encrypted!, 24);
+
+  return { encrypted: packed, ephemeralPubkey: ephemeralKeypair.publicKey };
+}
+```
+
+The sender:
+
+1. Generates a fresh ephemeral X25519 keypair for each note.
+2. Derives the shared secret via ECDH: `nacl.box` performs `X25519(ephemeralSecretKey, recipientViewingPubkey)` internally.
+3. Encrypts `amount ‖ blinding` (64 bytes of plaintext) using XSalsa20-Poly1305.
+4. Passes `ephemeralPubkey` and the ciphertext to `ShieldedPoolV5.transact()`.
+
+`ShieldedPoolV5` stores both in the `NewCommitment` event:
+
+```cairo
+self.emit(NewCommitmentEvent {
+    commitment:       out_commitment_0,
+    leaf_index:       idx0,
+    encrypted_output: encrypted_output_0,
+    ephemeral_pubkey: ephemeral_pubkey_0,
+});
+```
+
+## Note decryption
+
+Recipients scan `NewCommitment` events and attempt to decrypt each one:
+
+```typescript
+export function decryptNote(
+  viewingPrivkey: Uint8Array,
+  senderEphemeralPubkey: Uint8Array,
+  encryptedData: Uint8Array
+): { amount: bigint; blinding: bigint } | null {
+  if (encryptedData.length < 25) return null;
+
+  const nonce      = encryptedData.slice(0, 24);
+  const ciphertext = encryptedData.slice(24);
+
+  const plaintext = nacl.box.open(
+    ciphertext,
+    nonce,
+    senderEphemeralPubkey,
+    viewingPrivkey
+  );
+  if (!plaintext || plaintext.length < 64) return null;
+
+  const amount   = bytes32ToBigint(plaintext.slice(0, 32));
+  const blinding = bytes32ToBigint(plaintext.slice(32, 64));
+
+  return { amount, blinding };
+}
+```
+
+After a successful decryption, the scanner recomputes the commitment from the recovered `amount`, the user's own `spendingPubkey`, and the `blinding`, then checks it against the on-chain commitment. A match confirms the note belongs to this user.
+
+## View tag optimisation
+
+Scanning every `NewCommitment` event requires one ECDH operation per event. The `computeViewTag` function derives a single-byte tag from the shared secret that can be checked before attempting full decryption:
+
+```typescript
+export function computeViewTag(
+  viewingPrivkey: Uint8Array,
+  ephemeralPubkey: Uint8Array
+): number {
+  const sharedSecret = nacl.scalarMult(viewingPrivkey, ephemeralPubkey);
+  return sharedSecret[0]; // first byte of shared secret
+}
+```
+
+A scanner can store the view tag alongside each event and skip decryption for any event whose tag does not match — reducing full decryptions by ~255/256 on average.
+
+## End-to-end flow
+
+<Steps>
+  <Step title="Registration">
+    Alice signs the SNIP-12 derivation message, calls `deriveKeypair`, and registers `(spendingPubkey, viewingPubkey)` in `StealthRegistry` via a one-time on-chain transaction.
+  </Step>
+  <Step title="Sender lookup">
+    Bob calls `lookupStealthKeys(STEALTH_REGISTRY, aliceAddress)`. If Alice is registered, he receives her `spendingPubkey` (for building Alice's output note commitment) and her `viewingPubkey` (for encrypting the note data).
+  </Step>
+  <Step title="Note construction">
+    Bob calls `createNote(transferAmount, aliceSpendingPubkey)` to produce Alice's output note. He calls `encryptNote(aliceViewingPubkey, amount, blinding)` to encrypt the note's secret fields.
+  </Step>
+  <Step title="Transaction submission">
+    Bob's client generates a Groth16 proof and calls `ShieldedPoolV5.transact()` through the relayer, passing the ciphertext and ephemeral public key for Alice's output note.
+  </Step>
+  <Step title="Scanning">
+    Alice's client fetches new `NewCommitment` events. For each event, she runs `decryptNote(viewingPrivkey, ephemeralPubkey, encryptedOutput)`. On success, she recomputes the commitment to verify it matches, then adds the note to her local store.
+  </Step>
+</Steps>
+
+<Tip>
+Because the relayer submits every transaction, Alice never sees Bob's address on-chain. The only information publicly visible is the new commitment leaf index and its encrypted payload — neither reveals sender, recipient, or amount.
+</Tip>

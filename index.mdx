@@ -1,97 +1,76 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Sable — Private BTC Yield on StarkNet"
+description: "Shield your Bitcoin, earn yield privately. Sable is a UTXO privacy pool on StarkNet L2 with Groth16 ZK proofs, association set compliance, and stealth addresses."
 ---
 
-## Setting up
+Sable is a private Bitcoin yield protocol built on StarkNet. Deposit WBTC into a shielded UTXO pool, earn yield through ERC-4626 strategies while your funds remain hidden, and withdraw or transfer privately — with no link between your deposit and withdrawal.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Connect your wallet, derive privacy keys, and make your first shielded deposit in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="How It Works" icon="shield" href="/how-it-works">
+    Understand the UTXO model, Groth16 ZK proofs, and how Sable achieves deposit-withdrawal unlinkability.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Privacy Pool" icon="lock" href="/privacy/overview">
+    Deposit, transfer, and withdraw BTC privately using the shielded UTXO pool.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Yield Vaults" icon="vault" href="/vaults/overview">
+    Six ERC-4626 strategies earning BTC yield on Vesu, Ekubo, Endur, and Nostra.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What makes Sable different
 
-Everything you need to create world-class documentation.
+Sable V2 is the first UTXO Privacy Pool on StarkNet — a complete evolution beyond fixed-denomination mixers.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="UTXO Model" icon="circle-nodes">
+    Variable-amount 2-in-2-out transactions. Split, merge, and transfer notes freely — no fixed denominations.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="1M+ Anonymity Set" icon="users">
+    A single depth-20 Merkle tree holds over 1,048,576 deposits, vastly larger than per-denomination pools.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Yield While Shielded" icon="chart-line">
+    Notes carry ERC-4626 vault shares. Your BTC earns yield automatically while hidden in the pool.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Association Sets" icon="check-double">
+    Dual Merkle proof shows your deposit is in a compliance-approved subset — without revealing which one.
   </Card>
-</Columns>
+  <Card title="Stealth Addresses" icon="eye-slash">
+    ECDH-encrypted note delivery. Recipients scan events to discover incoming notes privately.
+  </Card>
+  <Card title="Relayer Submission" icon="user-secret">
+    A relayer submits all transactions on-chain. Your wallet address never appears as the sender.
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Connect your StarkNet wallet">
+    Sable runs on StarkNet mainnet. Connect a compatible wallet such as Argent X or Braavos.
+  </Step>
+  <Step title="Derive your privacy keys">
+    Sign a deterministic message to generate your spending and viewing keypair. This is a one-time, gasless operation — your keys are always recoverable from the same wallet.
+  </Step>
+  <Step title="Deposit BTC into the pool">
+    Approve WBTC and deposit. The pool generates a Groth16 ZK proof client-side (~15 seconds) and a relayer submits the transaction on your behalf.
+  </Step>
+  <Step title="Earn yield, transfer, or withdraw privately">
+    Your shielded note accrues vault shares. Send BTC privately to any registered address, or withdraw to a fresh address with no on-chain link to your deposit.
+  </Step>
+</Steps>
+
+## Deployed contracts
+
+| Contract | Address |
+|---|---|
+| **ShieldedPoolV5** | `0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343` |
+| **Groth16VerifierV5** | `0x4d9b64950154d0287290c17ecd9b32e145b097f907685a1594692acf2d5e60e` |
+| **StealthRegistry** | `0x4d92ec179fb61372b5cce17600bb9730d4672138dd89297fa7b55bb570bc01c` |
+| **ASPRegistry** | `0x28710c0f81594d75e3a4ed46ce13a151a03f1e37618245db2ed7e590e4446a2` |
+
+<Note>
+  All contracts are deployed on StarkNet mainnet. View transactions on [Voyager](https://voyager.online) or [Starkscan](https://starkscan.co).
+</Note>

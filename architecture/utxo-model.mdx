@@ -1,0 +1,254 @@
+---
+title: "UTXO Model"
+description: "How Sable V2 implements variable-amount shielded notes using a Tornado Nova-inspired 2-in-2-out UTXO architecture with Poseidon commitments and a depth-20 incremental Merkle tree."
+---
+
+Sable V2 replaces fixed-denomination Tornado Cash-style pools with a **UTXO model** inspired by Tornado Nova. Every privacy operation — deposit, transfer, withdrawal, split, or merge — is expressed as a single 2-input, 2-output transaction. Notes carry vault shares rather than raw satoshis, so yield accrues automatically while funds remain shielded.
+
+## Note structure
+
+A UTXO note is defined by the `UTXONote` interface in `utxo.ts`:
+
+```typescript
+export interface UTXONote {
+  amount: bigint;      // vault shares (not raw sats)
+  pubkey: string;      // owner's spendingPubkey (hex)
+  blinding: string;    // 31-byte random field element (hex)
+  commitment: string;  // on-chain leaf: Poseidon(Poseidon(amount, pubkey), blinding)
+  index: number;       // leaf index in the Merkle tree (-1 if unconfirmed)
+  spent: boolean;      // true once the nullifier has been submitted
+}
+```
+
+Notes are serialised to `localStorage` and loaded back on page refresh. Only unspent, confirmed notes (`index >= 0 && !spent`) contribute to the shielded balance.
+
+## Commitment formula
+
+The commitment is a nested 2-input Poseidon hash, chosen for compatibility with the Garaga BN254 field:
+
+```
+commitment = Poseidon(Poseidon(amount, pubkey), blinding)
+```
+
+In TypeScript (`utxo.ts`):
+
+```typescript
+export async function computeCommitment(
+  amount: bigint,
+  pubkey: string,
+  blinding: string
+): Promise<string> {
+  const inner = await poseidonHash2(amount, BigInt(pubkey));
+  const commitment = await poseidonHash2(inner, BigInt(blinding));
+  return "0x" + commitment.toString(16);
+}
+```
+
+The `blinding` is a freshly sampled 31-byte random field element, making commitments unlinkable across operations even for the same owner.
+
+```typescript
+export function randomFieldElement(): string {
+  const bytes = new Uint8Array(31);
+  crypto.getRandomValues(bytes);
+  let hex = "0x";
+  for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+  return hex;
+}
+```
+
+## Nullifier formula
+
+The nullifier proves ownership without revealing the note. It is derived deterministically from the owner's private key, the commitment, and the note's Merkle position:
+
+```
+signature  = Poseidon(Poseidon(privkey, commitment), pathIndices)
+nullifier  = Poseidon(Poseidon(commitment, pathIndices), signature)
+```
+
+In TypeScript (`utxo.ts`):
+
+```typescript
+export async function computeNullifier(
+  privkey: string,
+  commitment: string,
+  pathIndices: number
+): Promise<string> {
+  const commitBig = BigInt(commitment);
+  const privBig   = BigInt(privkey);
+  const pathBig   = BigInt(pathIndices);
+
+  const sigInner  = await poseidonHash2(privBig, commitBig);
+  const signature = await poseidonHash2(sigInner, pathBig);
+
+  const nullInner = await poseidonHash2(commitBig, pathBig);
+  const nullifier = await poseidonHash2(nullInner, signature);
+
+  return "0x" + nullifier.toString(16);
+}
+```
+
+`ShieldedPoolV5` stores every spent nullifier and rejects any transaction that reuses one:
+
+```cairo
+assert(!self.nullifier_hashes.read(in_nullifier_0), 'Pool: nullifier 0 spent');
+assert(!self.nullifier_hashes.read(in_nullifier_1), 'Pool: nullifier 1 spent');
+assert(in_nullifier_0 != in_nullifier_1, 'Pool: duplicate nullifiers');
+```
+
+## Note creation helpers
+
+```typescript
+// Create a note for a given amount and owner pubkey
+export async function createNote(
+  amount: bigint,
+  pubkey: string
+): Promise<UTXONote> {
+  const blinding = randomFieldElement();
+  const commitment = await computeCommitment(amount, pubkey, blinding);
+  return { amount, pubkey, blinding, commitment, index: -1, spent: false };
+}
+
+// Create a zero-amount placeholder note (used as dummy input/output)
+export async function createDummyNote(pubkey: string): Promise<UTXONote> {
+  return createNote(BigInt(0), pubkey);
+}
+```
+
+## Operation types
+
+Every call to `ShieldedPoolV5.transact()` consumes exactly 2 input notes and produces exactly 2 output notes. The `publicAmount` circuit signal represents net token flow across the pool boundary.
+
+<CardGroup cols={2}>
+  <Card title="Deposit" icon="arrow-down-to-line">
+    **Inputs:** 2 dummy notes (amount = 0)
+
+    **Outputs:** 1 real note (deposited shares) + 1 dummy note
+
+    **publicAmount:** `+deposit_amount` (positive)
+
+    The pool pulls WBTC from the depositor, deposits it into the ERC-4626 vault, and inserts both output commitments.
+  </Card>
+  <Card title="Transfer" icon="arrow-right-arrow-left">
+    **Inputs:** 1–2 real input notes summing ≥ transfer amount
+
+    **Outputs:** 1 note for recipient + 1 change note for sender
+
+    **publicAmount:** `0` (no token movement)
+
+    The recipient's pubkey is retrieved from `StealthRegistry`. No WBTC moves; only the Merkle tree is updated.
+  </Card>
+  <Card title="Withdraw" icon="arrow-up-from-line">
+    **Inputs:** 1–2 real input notes
+
+    **Outputs:** 1 change note + 1 dummy note
+
+    **publicAmount:** `-(withdraw_amount)` (negative, wrapped in BN254 field)
+
+    The pool redeems vault shares and transfers WBTC to the recipient address.
+  </Card>
+  <Card title="Split / merge" icon="code-branch">
+    **Inputs:** 1–2 notes
+
+    **Outputs:** 2 notes with rearranged amounts
+
+    **publicAmount:** `0`
+
+    Allows combining two small notes into one, or splitting one large note into two.
+  </Card>
+</CardGroup>
+
+<Info>
+The circuit enforces value conservation: `sum(inputAmounts) + publicAmount ≡ sum(outputAmounts)` over the BN254 scalar field. Negative `publicAmount` values represent withdrawals using field-wrap arithmetic: `publicAmount = FIELD_SIZE - withdraw_amount`.
+</Info>
+
+## Dummy inputs and outputs
+
+When a user has no existing notes to spend (e.g., on deposit), the circuit still requires exactly 2 inputs. A dummy note has `amount = 0` and bypasses the Merkle root check via `ForceEqualIfEnabled` in the Circom circuit — the constraint is simply skipped when the input amount is zero.
+
+Similarly, when only one output note is meaningful (e.g., on full withdrawal), the second output is a dummy note with `amount = 0`.
+
+```typescript
+export async function createDummyNote(pubkey: string): Promise<UTXONote> {
+  return createNote(BigInt(0), pubkey);
+}
+```
+
+## Incremental Merkle tree
+
+Commitments are stored in a depth-20 incremental Merkle tree, giving a maximum capacity of 2²⁰ = **1,048,576 leaves** in a single unified pool. The hash function is Poseidon over BN254, matching the circuit.
+
+```typescript
+export const TREE_DEPTH = 20;
+
+export interface MerkleProof {
+  pathElements: string[]; // 20 sibling hashes
+  pathIndices: number;    // leaf index (encodes left/right path)
+  root: string;
+}
+```
+
+The `IncrementalMerkleTree` class in `merkle.ts` maintains a set of `filledSubtrees` — one per level — to insert each new leaf in O(depth) time without storing the full tree:
+
+```typescript
+async insert(leaf: bigint): Promise<number> {
+  const index = this.leaves.length;
+  this.leaves.push(leaf);
+
+  let currentHash = leaf;
+  let currentIndex = index;
+
+  for (let level = 0; level < this.depth; level++) {
+    if (currentIndex % 2 === 0) {
+      this.filledSubtrees[level] = currentHash;
+      currentHash = await poseidonHash2(currentHash, this.zeros[level]);
+    } else {
+      currentHash = await poseidonHash2(this.filledSubtrees[level], currentHash);
+    }
+    currentIndex = Math.floor(currentIndex / 2);
+  }
+
+  this.currentRoot = currentHash;
+  return index;
+}
+```
+
+On-chain, `ShieldedPoolV5` mirrors this structure in Cairo and stores the last 30 roots (`ROOT_HISTORY_SIZE = 30`) to tolerate concurrent transactions without root mismatches:
+
+```cairo
+const TREE_DEPTH: u32 = 20;
+const MAX_TREE_SIZE: u32 = 1048576;
+const ROOT_HISTORY_SIZE: u32 = 30;
+```
+
+The client rebuilds the tree from on-chain `NewCommitment` events before generating each proof:
+
+```typescript
+export async function buildTreeFromEvents(
+  events: Array<{ commitment: string; leafIndex: number }>
+): Promise<IncrementalMerkleTree> {
+  const tree = await IncrementalMerkleTree.create(TREE_DEPTH);
+  const sorted = [...events].sort((a, b) => a.leafIndex - b.leafIndex);
+
+  let nextExpected = 0;
+  for (const evt of sorted) {
+    while (nextExpected < evt.leafIndex) {
+      await tree.insert(BigInt(0));
+      nextExpected++;
+    }
+    await tree.insert(BigInt(evt.commitment));
+    nextExpected++;
+  }
+
+  return tree;
+}
+```
+
+## Privacy guarantees
+
+| Property | Mechanism |
+|----------|-----------|
+| Deposit-withdrawal unlinkability | Groth16 ZK proof — verifier learns nothing about which deposit is being spent |
+| Amount hiding | Variable-amount notes; no fixed denominations |
+| Double-spend prevention | On-chain nullifier map in `ShieldedPoolV5` |
+| Large anonymity set | Single depth-20 tree supports 1,048,576 deposits |
+| Yield while shielded | Notes carry ERC-4626 vault shares; yield accrues without revealing the owner |

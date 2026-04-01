@@ -1,0 +1,111 @@
+{
+  "projectType": "saas",
+  "projectName": "Sable",
+  "projectDescription": "A private BTC yield protocol on StarkNet L2 combining UTXO shielded transfers, Groth16 ZK proofs, association set compliance, and stealth addresses for deposit-withdrawal unlinkability with automatic yield accrual.",
+  "theme": "willow",
+  "primaryColor": "#7c7c7c",
+  "lightColor": "#0d0d0d",
+  "darkColor": "#cacaca",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "how-it-works"
+            ]
+          },
+          {
+            "group": "Privacy Pool",
+            "pages": [
+              "privacy/overview",
+              "privacy/key-setup",
+              "privacy/deposit-transfer-withdraw",
+              "privacy/note-scanning",
+              "privacy/association-sets"
+            ]
+          },
+          {
+            "group": "Yield Vaults",
+            "pages": [
+              "vaults/overview",
+              "vaults/strategies",
+              "vaults/dca-cdp"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Technical Reference",
+        "groups": [
+          {
+            "group": "Architecture",
+            "pages": [
+              "architecture/system-overview",
+              "architecture/utxo-model",
+              "architecture/stealth-addresses"
+            ]
+          },
+          {
+            "group": "ZK Circuit",
+            "pages": [
+              "circuit/overview",
+              "circuit/transaction-circuit",
+              "circuit/proving-verification"
+            ]
+          },
+          {
+            "group": "Smart Contracts",
+            "pages": [
+              "contracts/deployed-contracts",
+              "contracts/shielded-pool",
+              "contracts/registries"
+            ]
+          },
+          {
+            "group": "Development",
+            "pages": [
+              "development/setup",
+              "development/environment",
+              "development/contract-compilation"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "UTXO privacy pool with 2-in-2-out Groth16 ZK transactions (Tornado Nova architecture)",
+    "Association set compliance — dual Merkle proof for regulatory-compatible withdrawals",
+    "ECDH stealth addresses for encrypted note delivery via on-chain scanning",
+    "Yield-bearing shielded notes — vault shares accrue ERC-4626 yield while funds are hidden",
+    "Depth-20 Merkle tree supporting 1M+ deposits in a single unified anonymity set",
+    "6 ERC-4626 yield vault strategies (Sentinel, Citadel, Trident, DeltaNeutral, Turbo, Apex)",
+    "Relayer-based transaction submission — user address never appears as sender",
+    "Client-side proof generation in browser (~10-15 seconds) using snarkjs + Garaga BN254"
+  ],
+  "publicApiSurface": [
+    "POST /api/relayer/transact — Submit ZK-proven transaction to on-chain pool",
+    "GET /api/relayer/fee-estimate — Fetch relayer fee for a pool",
+    "GET /api/relayer/pool-status — Get current root and commitment events",
+    "GET /api/asp — Fetch association set commitments and root",
+    "deriveKeypair(signatureR, signatureS): Promise<Keypair>",
+    "encryptNote(recipientViewingPubkey, amount, blinding): { encrypted, ephemeralPubkey }",
+    "decryptNote(viewingPrivkey, senderEphemeralPubkey, encryptedData): { amount, blinding } | null",
+    "computeCommitment(amount, pubkey, blinding): Promise<string>",
+    "computeNullifier(privkey, commitment, pathIndices): Promise<string>",
+    "generateTransactionProof(txInputs: TransactionInputs): Promise<ProofResult>",
+    "scanForNotes(events, keypair, knownIndices): Promise<UTXONote[]>",
+    "fetchCommitmentEvents(providerOrUrl, poolAddress, fromBlock): Promise<NewCommitmentEvent[]>",
+    "lookupStealthKeys(registryAddress, userAddress): Promise<{ spendingPubkey, viewingPubkey } | null>",
+    "buildPermissiveSubsetTree(mainTreeCommitments): Promise<IncrementalMerkleTree>",
+    "buildFilteredSubsetTree(allCommitments, excludedIndices): Promise<IncrementalMerkleTree>",
+    "ShieldedPoolV5.transact() — Unified UTXO deposit/transfer/withdraw on StarkNet",
+    "StealthRegistry.register() / get_keys() / is_registered()",
+    "ASPRegistry — Association set root management"
+  ]
+}

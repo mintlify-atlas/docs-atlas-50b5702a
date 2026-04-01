@@ -1,0 +1,163 @@
+---
+title: "Privacy Key Setup"
+description: "How Sable derives a spending key and viewing key from your wallet signature, and why these keys are separate from your StarkNet address."
+---
+
+Your StarkNet wallet address is public — every transaction you sign is visible on-chain. The privacy pool requires a separate keypair so that:
+
+- Notes can be encrypted to a **viewing key** that you alone control, with no on-chain link to your wallet.
+- Spending authority is guarded by a **spending key** that never leaves your browser.
+
+These keys are derived deterministically from a signed message, so the same wallet always produces the same keypair. There is no mnemonic to back up separately.
+
+## Key derivation
+
+<Steps>
+  <Step title="Sign the derivation message">
+    Your wallet signs a typed message using the EIP-712 / SNIP-12 structured data format. The message content is fixed and defined in `stealth.ts`:
+
+    ```typescript
+    export const KEYPAIR_DERIVATION_MESSAGE = {
+      types: {
+        StarkNetDomain: [
+          { name: "name", type: "felt" },
+          { name: "version", type: "felt" },
+          { name: "chainId", type: "felt" },
+        ],
+        Message: [
+          { name: "action", type: "felt" },
+        ],
+      },
+      primaryType: "Message" as const,
+      domain: {
+        name: "Sable V2",
+        version: "1",
+        chainId: "0x534e5f4d41494e",
+      },
+      message: {
+        action: "sable-v2-derive-keys",
+      },
+    };
+    ```
+
+    Signing this message does **not** send a transaction or spend any gas. It only produces a signature `(r, s)`.
+  </Step>
+
+  <Step title="Derive the spending key">
+    The signature components `r` and `s` are fed into two rounds of Poseidon hashing:
+
+    ```typescript
+    export async function deriveKeypair(
+      signatureR: string,
+      signatureS: string
+    ): Promise<Keypair> {
+      const rBig = BigInt(signatureR);
+      const sBig = BigInt(signatureS);
+
+      const spendingPrivkeyBig = await poseidonHash2(rBig, sBig);
+      const spendingPrivkey = "0x" + spendingPrivkeyBig.toString(16);
+
+      const spendingPubkeyBig = await poseidonHash1(spendingPrivkeyBig);
+      const spendingPubkey = "0x" + spendingPubkeyBig.toString(16);
+      // ...
+    }
+    ```
+
+    `spendingPrivkey = Poseidon(r, s)`  
+    `spendingPubkey  = Poseidon(spendingPrivkey)`
+  </Step>
+
+  <Step title="Derive the viewing key">
+    The viewing key uses the same signature components in reversed order to produce an independent secret:
+
+    ```typescript
+      const viewingSeedBig = await poseidonHash2(sBig, rBig);
+      const viewingSeedHex = viewingSeedBig.toString(16).padStart(64, "0");
+      const viewingPrivkey = hexToBytes(viewingSeedHex.slice(0, 64));
+
+      const viewingPubkey = nacl.scalarMult.base(viewingPrivkey);
+
+      return { spendingPrivkey, spendingPubkey, viewingPrivkey, viewingPubkey };
+    ```
+
+    `viewingPrivkey` is an X25519 private key (32 bytes). `viewingPubkey` is its corresponding Curve25519 public key. These are used for NaCl box encryption of note data.
+  </Step>
+</Steps>
+
+## The Keypair interface
+
+```typescript
+export interface Keypair {
+  spendingPrivkey: string;   // Poseidon field element (hex string)
+  spendingPubkey: string;    // Poseidon field element (hex string)
+  viewingPrivkey: Uint8Array; // X25519 private key (32 bytes)
+  viewingPubkey: Uint8Array;  // X25519 public key (32 bytes)
+}
+```
+
+| Field | Used for |
+|---|---|
+| `spendingPrivkey` | Computing note nullifiers; passed as a circuit private input |
+| `spendingPubkey` | Included in note commitments; passed to senders for note creation |
+| `viewingPrivkey` | Decrypting incoming note ciphertexts |
+| `viewingPubkey` | Published in StealthRegistry so others can send you notes |
+
+## Persistent storage
+
+After derivation, the keypair is serialised and stored in `localStorage` under the key `sable_v2_keypair`. On subsequent page loads it is loaded automatically — no re-signing required unless you clear browser storage.
+
+```typescript
+const KEYPAIR_STORAGE_KEY = "sable_v2_keypair";
+
+export function saveKeypair(keypair: Keypair): void {
+  const data = {
+    spendingPrivkey: keypair.spendingPrivkey,
+    spendingPubkey: keypair.spendingPubkey,
+    viewingPrivkey: bytesToHex(keypair.viewingPrivkey),
+    viewingPubkey: bytesToHex(keypair.viewingPubkey),
+  };
+  localStorage.setItem(KEYPAIR_STORAGE_KEY, JSON.stringify(data));
+}
+```
+
+<Note>
+  Clearing browser storage removes your keypair. Your notes are still safe on-chain — you can re-derive the same keypair by signing the derivation message again with the same wallet.
+</Note>
+
+## StealthRegistry registration
+
+To receive shielded transfers from other users, you must publish your viewing and spending public keys on-chain in the StealthRegistry contract (`0x4d92ec179fb61372b5cce17600bb9730d4672138dd89297fa7b55bb570bc01c`).
+
+Senders call `lookupStealthKeys` to retrieve a recipient's public keys before encrypting a note:
+
+```typescript
+export async function lookupStealthKeys(
+  registryAddress: string,
+  userAddress: string
+): Promise<{ spendingPubkey: string; viewingPubkey: string } | null> {
+  const provider = new RpcProvider({ nodeUrl: STARKNET_RPC });
+
+  const isRegistered = await provider.callContract({
+    contractAddress: registryAddress,
+    entrypoint: "is_registered",
+    calldata: [userAddress],
+  });
+  if (isRegistered[0] === "0x0") return null;
+
+  const keys = await provider.callContract({
+    contractAddress: registryAddress,
+    entrypoint: "get_keys",
+    calldata: [userAddress],
+  });
+  return {
+    spendingPubkey: "0x" + BigInt(keys[0]).toString(16),
+    viewingPubkey: "0x" + BigInt(keys[2]).toString(16),
+  };
+}
+```
+
+If a recipient is not registered, senders can still create notes using a manually shared `spendingPubkey` — the recipient will need to scan for the note using their viewing key.
+
+<Warning>
+  Never share your `spendingPrivkey`. It can be used to compute nullifiers for your notes and drain your shielded balance. The `viewingPrivkey` should also be kept private; exposing it allows an observer to read (but not spend) all your incoming notes.
+</Warning>

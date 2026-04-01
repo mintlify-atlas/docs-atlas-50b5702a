@@ -1,0 +1,75 @@
+---
+title: "Privacy Pool Overview"
+description: "How the Sable V5 UTXO privacy pool works — variable-amount shielded BTC transfers with association set compliance on StarkNet."
+---
+
+The Sable V5 Privacy Pool is a UTXO-based shielded pool for BTC on StarkNet. It allows you to deposit, transfer, and withdraw WBTC without revealing the link between your deposit and withdrawal addresses. All transactions are proven with a Groth16 ZK proof generated entirely in the browser.
+
+<Info>
+  The pool is live on StarkNet Mainnet at contract address `0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343`.
+</Info>
+
+## How it works
+
+Every shielded balance is represented as a set of **UTXO notes**. Each note encodes an amount and is committed into a depth-20 Merkle tree on-chain. To spend a note, you prove knowledge of its secret blinding factor and private key — without revealing which leaf you are spending.
+
+The circuit enforces a single conservation rule:
+
+```
+sum(inputs) + publicAmount = sum(outputs)
+```
+
+- **Deposit**: `publicAmount` is positive — external WBTC enters the pool.
+- **Transfer**: `publicAmount` is zero — value moves between notes with no on-chain amount visible.
+- **Withdrawal**: `publicAmount` is negative — WBTC leaves the pool to a recipient address.
+
+## Core features
+
+<CardGroup cols={3}>
+  <Card title="UTXO model" icon="coins">
+    Notes hold variable amounts between 1,000 sats (0.00001 BTC) and 1,000,000 sats (0.01 BTC). You can hold multiple notes and combine or split them across transactions.
+  </Card>
+  <Card title="Association sets" icon="shield-check">
+    Every proof includes a dual Merkle proof against an ASP subset tree. This lets you demonstrate your deposit is "clean" without revealing which deposit is yours.
+  </Card>
+  <Card title="Stealth addresses" icon="eye-slash">
+    Recipients register spending and viewing public keys in the on-chain StealthRegistry. Senders encrypt notes to the recipient's viewing key using NaCl box (X25519 + XSalsa20-Poly1305).
+  </Card>
+</CardGroup>
+
+## Pool parameters
+
+| Parameter | Value |
+|---|---|
+| Contract address | `0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343` |
+| Asset | WBTC (`0x03fe2b97c1fd336e750087d68b9b867997fd64a2661ff3ca5a7c771641e8e7ac`) |
+| Minimum deposit | 1,000 sats (0.00001 BTC) |
+| Maximum deposit | 1,000,000 sats (0.01 BTC) |
+| Merkle tree depth | 20 (capacity: 1,048,576 notes) |
+| Proof system | Groth16 (snarkjs) |
+| Hash function | Poseidon (circomlibjs) |
+
+## Privacy guarantees
+
+- **Zero-knowledge of deposit/withdrawal link** — the Groth16 proof reveals only the Merkle root, nullifier hash, and public amount.
+- **1M+ anonymity set** — the depth-20 tree can hold over one million commitments, providing a large crowd in which any given note is hidden.
+- **Dual proof** — the association set proof demonstrates compliance without linking deposits to an identity.
+- **ECDH note delivery** — encrypted outputs are stored on-chain in `NewCommitment` events. Only the holder of the correct viewing key can decrypt them.
+- **Yield while shielded** — deposited WBTC is held in the Sentinel vault; vault shares accrue yield even while funds remain private.
+
+## Explore further
+
+<CardGroup cols={2}>
+  <Card title="Privacy key setup" icon="key" href="/privacy/key-setup">
+    How to derive your spending and viewing keys from a wallet signature.
+  </Card>
+  <Card title="Deposit, transfer & withdraw" icon="arrow-right-arrow-left" href="/privacy/deposit-transfer-withdraw">
+    Step-by-step flows for each operation, including proof generation and relayer submission.
+  </Card>
+  <Card title="Note scanning" icon="magnifying-glass" href="/privacy/note-scanning">
+    How to discover incoming notes by trial-decrypting on-chain commitment events.
+  </Card>
+  <Card title="Association sets" icon="list-check" href="/privacy/association-sets">
+    How the ASP subset tree enables compliance proofs without revealing your identity.
+  </Card>
+</CardGroup>

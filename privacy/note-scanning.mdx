@@ -1,0 +1,191 @@
+---
+title: "Note Scanning"
+description: "How recipients discover incoming shielded notes by fetching NewCommitment events and trial-decrypting with their viewing key."
+---
+
+When someone sends you a shielded note, they encrypt the note's amount and blinding factor to your `viewingPubkey` and include the ciphertext in the `NewCommitment` event emitted by the pool contract. Because the pool is a shielded system, the contract itself cannot tell you which events belong to you — you must scan all events and attempt decryption.
+
+## The NewCommitment event
+
+Every deposit, transfer, and withdrawal appends at least one commitment to the Merkle tree and emits a `NewCommitment` event. The event carries everything a recipient needs to recover their note:
+
+```typescript
+export interface NewCommitmentEvent {
+  commitment: string;       // Poseidon commitment hash (leaf value)
+  leafIndex: number;        // Position in the Merkle tree
+  encryptedOutput: Uint8Array; // NaCl box ciphertext (nonce + ciphertext)
+  ephemeralPubkey: Uint8Array; // Sender's one-time X25519 public key
+}
+```
+
+The event selector for `NewCommitment` is:
+
+```
+0x22e3e55b690d7d609fdd9acbb8a48098de7fa7874cf95d975b1264b0c24d161
+```
+
+## Fetching events
+
+`fetchCommitmentEvents` issues paginated `starknet_getEvents` JSON-RPC calls until all events from `fromBlock` to `latest` have been retrieved:
+
+```typescript
+export async function fetchCommitmentEvents(
+  providerOrUrl: string,
+  poolAddress: string,
+  fromBlock: number = 0
+): Promise<NewCommitmentEvent[]> {
+  const events: NewCommitmentEvent[] = [];
+  let continuationToken: string | undefined;
+
+  do {
+    const body = {
+      jsonrpc: "2.0",
+      method: "starknet_getEvents",
+      params: {
+        filter: {
+          address: poolAddress,
+          keys: [[NEW_COMMITMENT_SELECTOR]],
+          from_block: { block_number: fromBlock },
+          to_block: "latest",
+          chunk_size: 100,
+          ...(continuationToken ? { continuation_token: continuationToken } : {}),
+        },
+      },
+      id: 1,
+    };
+
+    const res = await fetch(providerOrUrl, { method: "POST", /* ... */ });
+    const json = await res.json();
+    // parse events, decode felt arrays to bytes...
+    continuationToken = json.result.continuation_token;
+  } while (continuationToken);
+
+  return events;
+}
+```
+
+Each event's data is decoded from StarkNet field elements (felts) into byte arrays. The commitment is reconstructed from its 128-bit low and high components:
+
+```
+commitment = (commitmentHigh << 128) + commitmentLow
+```
+
+The encrypted output felts are unpacked 31 bytes at a time (felt max is 252 bits), and the ephemeral pubkey is reassembled from its two 128-bit limbs.
+
+<Tip>
+  Pass a `fromBlock` value equal to the pool's deploy block (`8332300`) to avoid scanning the entire StarkNet history. Store the last scanned block in `localStorage` and increment it on each scan.
+</Tip>
+
+## Scanning for your notes
+
+`scanForNotes` iterates over every fetched event, attempts decryption, and verifies the result by recomputing the commitment:
+
+```typescript
+export async function scanForNotes(
+  events: NewCommitmentEvent[],
+  keypair: Keypair,
+  knownIndices: Set<number> = new Set()
+): Promise<UTXONote[]> {
+  const discovered: UTXONote[] = [];
+
+  for (const evt of events) {
+    if (knownIndices.has(evt.leafIndex)) continue;
+
+    const decrypted = decryptNote(
+      keypair.viewingPrivkey,
+      evt.ephemeralPubkey,
+      evt.encryptedOutput
+    );
+
+    if (!decrypted) continue;
+
+    const recomputed = await computeCommitment(
+      decrypted.amount,
+      keypair.spendingPubkey,
+      "0x" + decrypted.blinding.toString(16)
+    );
+
+    if (recomputed.toLowerCase() !== evt.commitment.toLowerCase()) continue;
+
+    discovered.push({
+      amount: decrypted.amount,
+      pubkey: keypair.spendingPubkey,
+      blinding: "0x" + decrypted.blinding.toString(16),
+      commitment: evt.commitment,
+      index: evt.leafIndex,
+      spent: false,
+    });
+  }
+
+  return discovered;
+}
+```
+
+The three-step check — decrypt, recompute commitment, compare — ensures that a successful decryption actually belongs to you and has not been tampered with.
+
+## View tag optimisation
+
+`computeViewTag` computes the first byte of the ECDH shared secret between your viewing key and the sender's ephemeral key. A sender can include this byte as a hint alongside the ciphertext, letting you skip full decryption for roughly 255/256 of events:
+
+```typescript
+export function computeViewTag(
+  viewingPrivkey: Uint8Array,
+  ephemeralPubkey: Uint8Array
+): number {
+  const sharedSecret = nacl.scalarMult(viewingPrivkey, ephemeralPubkey);
+  return sharedSecret[0]; // first byte of shared secret
+}
+```
+
+Compare this value against the stored view tag before attempting `decryptNote`. If the bytes do not match, skip the event immediately.
+
+## Full scanning example
+
+```typescript
+import { fetchCommitmentEvents, scanForNotes } from "@/lib/privacy/note-scanner";
+import { loadKeypair, loadNotes, saveNotes } from "@/lib/privacy/keypair";
+import { getUnspentNotes } from "@/lib/privacy/utxo";
+
+const POOL_ADDRESS = "0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343";
+const RPC_URL = "https://starknet-mainnet.infura.io/v3/<YOUR_KEY>";
+const DEPLOY_BLOCK = 8332300;
+
+async function refreshNotes() {
+  const keypair = loadKeypair();
+  if (!keypair) throw new Error("No keypair found — derive keys first");
+
+  // Fetch all NewCommitment events from the pool
+  const events = await fetchCommitmentEvents(RPC_URL, POOL_ADDRESS, DEPLOY_BLOCK);
+
+  // Skip leaf indices we already know about
+  const existing = loadNotes();
+  const knownIndices = new Set(existing.map((n) => n.index));
+
+  // Trial-decrypt and verify
+  const newNotes = await scanForNotes(events, keypair, knownIndices);
+
+  if (newNotes.length > 0) {
+    const all = loadNotes();
+    all.push(...newNotes);
+    saveNotes(all);
+    console.log(`Discovered ${newNotes.length} new note(s)`);
+  }
+}
+```
+
+## Practical guidance
+
+<AccordionGroup>
+  <Accordion title="When should I scan?">
+    Scan after any transaction where someone might have sent you a note — including your own deposits (to recover the note if `localStorage` was cleared). You can also run a periodic scan in the background, storing the last scanned block number to minimise RPC load.
+  </Accordion>
+  <Accordion title="What if scanning returns nothing?">
+    If `scanForNotes` returns an empty array, either no notes addressed to you have been deposited since `fromBlock`, or your keypair does not match the one used to encrypt the notes. Verify you are using the same wallet address that was registered in the StealthRegistry.
+  </Accordion>
+  <Accordion title="What do I do with discovered notes?">
+    Notes returned by `scanForNotes` should be appended to the notes stored in `localStorage` via `saveNotes`. They are then immediately available to the `deposit`, `withdraw`, and transfer flows through `getUnspentNotes`.
+  </Accordion>
+  <Accordion title="Can I scan without a viewing key?">
+    No. Trial decryption requires `viewingPrivkey`. Anyone with only your `spendingPubkey` or wallet address cannot recover your note contents.
+  </Accordion>
+</AccordionGroup>

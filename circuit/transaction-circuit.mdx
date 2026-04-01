@@ -1,0 +1,281 @@
+---
+title: "Transaction Circuit"
+description: "Line-by-line breakdown of transaction.circom — the 134-line Groth16 circuit that enforces UTXO validity, dual Merkle membership, value conservation, and anti-frontrunning."
+---
+
+`transaction.circom` is the single circuit that handles every Sable operation: deposit, transfer, withdraw, split, and merge. It is instantiated at depth 20 and compiled to 24,632 non-linear constraints.
+
+## Signal declarations
+
+```circom
+pragma circom 2.0.0;
+
+template Transaction(levels) {
+    // --- Public signals ---
+    signal input root;
+    signal input subsetRoot;
+    signal input publicAmount;
+    signal input extDataHash;
+
+    signal output inputNullifier[2];
+    signal output outputCommitment[2];
+
+    // --- Private signals (inputs) ---
+    signal input inAmount[2];
+    signal input inPrivateKey[2];
+    signal input inBlinding[2];
+    signal input inPathIndices[2];
+    signal input inPathElements[2][levels];
+    signal input inSubsetPathElements[2][levels];
+    signal input inSubsetPathIndices[2];
+
+    // --- Private signals (outputs) ---
+    signal input outAmount[2];
+    signal input outPubkey[2];
+    signal input outBlinding[2];
+```
+
+The circuit takes exactly 2 inputs and produces exactly 2 outputs in every transaction. Deposits use dummy zero-amount inputs; withdrawals use a field-wrapped negative `publicAmount`.
+
+## Sub-circuit components
+
+### `Keypair` — public key derivation
+
+```circom
+// keypair.circom
+template Keypair() {
+    signal input privateKey;
+    signal output publicKey;
+
+    component hasher = Poseidon(1);
+    hasher.inputs[0] <== privateKey;
+    publicKey <== hasher.out;
+}
+```
+
+`publicKey = Poseidon(privateKey)`. This is a one-way function: the circuit proves the prover knows the private key corresponding to the public key embedded in the note commitment, without revealing the private key.
+
+### `Signature` — commitment ownership proof
+
+```circom
+// keypair.circom
+template Signature() {
+    signal input privateKey;
+    signal input commitment;
+    signal input merklePath;
+    signal output out;
+
+    component inner = Poseidon(2);
+    inner.inputs[0] <== privateKey;
+    inner.inputs[1] <== commitment;
+
+    component outer = Poseidon(2);
+    outer.inputs[0] <== inner.out;
+    outer.inputs[1] <== merklePath;
+    out <== outer.out;
+}
+```
+
+Produces a deterministic signature: `Poseidon(Poseidon(privkey, commitment), merklePath)`. The signature is position-specific — the same note at a different tree index produces a different nullifier, preventing cross-position replay.
+
+### `MerkleProof` — depth-20 membership proof
+
+```circom
+// merkle_proof.circom
+template MerkleProof(levels) {
+    signal input leaf;
+    signal input pathElements[levels];
+    signal input pathIndices;
+    signal output root;
+
+    component switcher[levels];
+    component hasher[levels];
+
+    component indexBits = Num2Bits(levels);
+    indexBits.in <== pathIndices;
+
+    for (var i = 0; i < levels; i++) {
+        switcher[i] = Switcher();
+        switcher[i].L <== i == 0 ? leaf : hasher[i - 1].out;
+        switcher[i].R <== pathElements[i];
+        switcher[i].sel <== indexBits.out[i];
+
+        hasher[i] = Poseidon(2);
+        hasher[i].inputs[0] <== switcher[i].outL;
+        hasher[i].inputs[1] <== switcher[i].outR;
+    }
+
+    root <== hasher[levels - 1].out;
+}
+```
+
+`pathIndices` is a single integer whose binary decomposition encodes left/right at each level. `Switcher` routes the current node to the left or right position before hashing, so the computed root matches regardless of the leaf's position in the tree.
+
+## Input processing loop
+
+The circuit iterates over both inputs with identical logic:
+
+### Step 1 — range check
+
+```circom
+inAmountCheck[i] = Num2Bits(248);
+inAmountCheck[i].in <== inAmount[i];
+```
+
+Constrains each input amount to 248 bits. This prevents arithmetic overflows inside the BN254 scalar field (~254 bits) and ensures amounts stay within a safe representable range.
+
+### Step 2 — keypair derivation
+
+```circom
+inKeypair[i] = Keypair();
+inKeypair[i].privateKey <== inPrivateKey[i];
+```
+
+Derives `publicKey` from the private key inside the circuit, so the prover cannot substitute an arbitrary public key.
+
+### Step 3 — commitment computation
+
+```circom
+inCommitInner[i] = Poseidon(2);
+inCommitInner[i].inputs[0] <== inAmount[i];
+inCommitInner[i].inputs[1] <== inKeypair[i].publicKey;
+
+inCommitOuter[i] = Poseidon(2);
+inCommitOuter[i].inputs[0] <== inCommitInner[i].out;
+inCommitOuter[i].inputs[1] <== inBlinding[i];
+```
+
+Note commitment formula:
+
+```
+commitment = Poseidon(Poseidon(amount, pubkey), blinding)
+```
+
+Nested 2-input Poseidon is used throughout for compatibility with Garaga's BN254 verifier, which only supports Poseidon with a fixed arity of 2. The outer blinding randomizes the commitment so two notes with identical amounts and owners are indistinguishable.
+
+### Step 4 — nullifier computation
+
+```circom
+inSig[i] = Signature();
+inSig[i].privateKey <== inPrivateKey[i];
+inSig[i].commitment <== inCommitOuter[i].out;
+inSig[i].merklePath <== inPathIndices[i];
+
+inNullInner[i] = Poseidon(2);
+inNullInner[i].inputs[0] <== inCommitOuter[i].out;
+inNullInner[i].inputs[1] <== inPathIndices[i];
+
+inNullOuter[i] = Poseidon(2);
+inNullOuter[i].inputs[0] <== inNullInner[i].out;
+inNullOuter[i].inputs[1] <== inSig[i].out;
+
+inputNullifier[i] <== inNullOuter[i].out;
+```
+
+Nullifier formula:
+
+```
+signature  = Poseidon(Poseidon(privkey, commitment), pathIndices)
+nullifier  = Poseidon(Poseidon(commitment, pathIndices), signature)
+```
+
+The nullifier is deterministic for a given (private key, commitment, position) triple but reveals nothing about any of those values to an observer.
+
+### Step 5 — dual Merkle proof
+
+```circom
+// Main tree: all deposits
+inTree[i] = MerkleProof(levels);
+inTree[i].leaf <== inCommitOuter[i].out;
+inTree[i].pathIndices <== inPathIndices[i];
+for (var j = 0; j < levels; j++) {
+    inTree[i].pathElements[j] <== inPathElements[i][j];
+}
+
+inCheckRoot[i] = ForceEqualIfEnabled();
+inCheckRoot[i].in[0] <== root;
+inCheckRoot[i].in[1] <== inTree[i].root;
+inCheckRoot[i].enabled <== inAmount[i];   // skipped when amount == 0
+
+// Subset tree: ASP-approved deposits only
+inSubsetTree[i] = MerkleProof(levels);
+inSubsetTree[i].leaf <== inCommitOuter[i].out;
+inSubsetTree[i].pathIndices <== inSubsetPathIndices[i];
+for (var j = 0; j < levels; j++) {
+    inSubsetTree[i].pathElements[j] <== inSubsetPathElements[i][j];
+}
+
+inCheckSubsetRoot[i] = ForceEqualIfEnabled();
+inCheckSubsetRoot[i].in[0] <== subsetRoot;
+inCheckSubsetRoot[i].in[1] <== inSubsetTree[i].root;
+inCheckSubsetRoot[i].enabled <== inAmount[i];
+```
+
+Every non-zero input must appear in both trees simultaneously:
+
+- **Main tree** (`root`): proves the note was ever deposited into the pool.
+- **Subset tree** (`subsetRoot`): proves the note belongs to the ASP's approved set. When compliance mode is disabled, the ASP sets `subsetRoot = root`, making all deposits implicitly approved.
+
+<Note>
+  `ForceEqualIfEnabled` is a circomlib comparator that enforces `in[0] === in[1]` only when `enabled` is non-zero. Setting `enabled <== inAmount[i]` means dummy inputs (amount = 0) bypass both root checks, enabling deposits with no prior shielded notes.
+</Note>
+
+## Output processing loop
+
+```circom
+for (var i = 0; i < 2; i++) {
+    outCommitInner[i] = Poseidon(2);
+    outCommitInner[i].inputs[0] <== outAmount[i];
+    outCommitInner[i].inputs[1] <== outPubkey[i];
+
+    outCommitOuter[i] = Poseidon(2);
+    outCommitOuter[i].inputs[0] <== outCommitInner[i].out;
+    outCommitOuter[i].inputs[1] <== outBlinding[i];
+
+    outputCommitment[i] <== outCommitOuter[i].out;
+
+    outAmountCheck[i] = Num2Bits(248);
+    outAmountCheck[i].in <== outAmount[i];
+
+    sumOuts += outAmount[i];
+}
+```
+
+Output note commitments follow the same nested Poseidon structure as input commitments. `outPubkey` can be any registered public key — the sender's own key (for change) or the recipient's key (for a private transfer).
+
+## Global constraints
+
+### Value conservation
+
+```circom
+sumIns + publicAmount === sumOuts;
+```
+
+`publicAmount` is positive for deposits (adds value to the shielded pool), negative for withdrawals (wrapped in the BN254 field), and zero for pure transfers. The circuit enforces that no value is created or destroyed.
+
+### Anti-double-spend
+
+```circom
+component sameNullifiers = IsEqual();
+sameNullifiers.in[0] <== inputNullifier[0];
+sameNullifiers.in[1] <== inputNullifier[1];
+sameNullifiers.out === 0;
+```
+
+Prevents a single note from being used for both input slots in the same transaction. Cross-transaction double-spend is prevented on-chain by the nullifier set stored in `ShieldedPoolV5`.
+
+### Anti-frontrunning
+
+```circom
+signal extDataSquare <== extDataHash * extDataHash;
+```
+
+Multiplying `extDataHash` by itself creates a quadratic constraint that forces the proving key to commit to this exact value. Any attempt to substitute different external data (recipient address, relayer fee, encrypted notes) produces a different `extDataHash`, causing on-chain verification to fail.
+
+## Circuit instantiation
+
+```circom
+component main {public [root, subsetRoot, publicAmount, extDataHash]} = Transaction(20);
+```
+
+The circuit is instantiated at `levels = 20`, supporting a tree with up to 2²⁰ = 1,048,576 commitments. The four public signals are listed explicitly; all remaining signals are private.

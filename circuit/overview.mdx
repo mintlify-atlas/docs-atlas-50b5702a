@@ -1,0 +1,146 @@
+---
+title: "ZK Circuit Overview"
+description: "How Sable's Groth16 circuit proves private UTXO transactions on BN254 without revealing amounts, keys, or which deposit is being spent."
+---
+
+## Why ZK proofs are needed
+
+Every Sable transaction moves value between shielded notes. The pool contract must enforce that:
+
+- no new value is created out of thin air
+- the spender actually owns the input notes
+- spent notes are never reused (double-spend prevention)
+- the transaction is bound to specific external data so it cannot be front-run
+
+Without a ZK proof, satisfying these requirements would force users to reveal which notes they own, breaking privacy entirely. A Groth16 proof lets the pool verify all of these properties from a single succinct proof while learning nothing about the prover's private keys, note amounts, or the identity of the input commitments.
+
+## What the circuit proves
+
+<CardGroup cols={1}>
+  <Card title="Seven guarantees enforced by every proof" icon="shield-check">
+    1. The prover owns the private key for each input note
+    2. Each input note exists in the state Merkle tree (depth 20)
+    3. Each input note exists in the ASP subset tree (dual Merkle proof)
+    4. All amounts are range-checked to 248 bits, preventing field overflow
+    5. Value is conserved: `sum(inputs) + publicAmount = sum(outputs)`
+    6. Nullifiers are unique — no double-spend within a single transaction
+    7. The proof is cryptographically bound to specific external data (anti-frontrunning)
+  </Card>
+</CardGroup>
+
+## Circuit statistics
+
+| Property | Value |
+|---|---|
+| Circuit | `transaction.circom` |
+| Proving system | Groth16 on BN254 |
+| Non-linear constraints | 24,632 |
+| Tree depth | 20 |
+| Browser proving time | ~10–15 seconds (snarkjs) |
+
+## Signals
+
+### Public inputs
+
+These four values are known to the verifier and appear on-chain.
+
+| Signal | Description |
+|---|---|
+| `root` | Merkle root of the main commitment tree (all deposits) |
+| `subsetRoot` | Merkle root of the ASP-curated compliance subset tree |
+| `publicAmount` | Net public value flow — positive for deposits, negative (field-wrapped) for withdrawals, zero for transfers |
+| `extDataHash` | Hash of external transaction data; binds the proof to a specific call |
+
+### Public outputs
+
+These signals are emitted by the circuit and checked on-chain.
+
+| Signal | Description |
+|---|---|
+| `inputNullifier[2]` | Two nullifiers, one per input note; stored on-chain to prevent reuse |
+| `outputCommitment[2]` | Two new commitments inserted into the Merkle tree |
+
+### Private inputs (96 total)
+
+The following signals are known only to the prover and are never revealed.
+
+| Group | Signals | Count |
+|---|---|---|
+| Input note amounts | `inAmount[2]` | 2 |
+| Input private keys | `inPrivateKey[2]` | 2 |
+| Input blindings | `inBlinding[2]` | 2 |
+| Main tree path indices | `inPathIndices[2]` | 2 |
+| Main tree path elements | `inPathElements[2][20]` | 40 |
+| Subset tree path elements | `inSubsetPathElements[2][20]` | 40 |
+| Subset tree path indices | `inSubsetPathIndices[2]` | 2 |
+| Output amounts | `outAmount[2]` | 2 |
+| Output public keys | `outPubkey[2]` | 2 |
+| Output blindings | `outBlinding[2]` | 2 |
+
+<Note>
+  Dummy inputs (amount = 0) are used for deposits, where the user has no existing notes to spend. `ForceEqualIfEnabled` skips the Merkle root check for any input whose amount is zero, so no valid proof path is required.
+</Note>
+
+## Circuit artifacts
+
+Three files are required for client-side proving and on-chain verification. They are compiled once during the trusted setup ceremony and served statically.
+
+<CardGroup cols={3}>
+  <Card title="transaction.wasm" icon="cube">
+    Compiled circuit witness generator. Loaded by snarkjs in the browser to compute the witness from circuit inputs. **2.1 MB.**
+  </Card>
+  <Card title="circuit_final.zkey" icon="key">
+    Groth16 proving key produced by the phase 2 trusted setup ceremony. Used alongside the WASM to generate proofs. **14 MB.**
+  </Card>
+  <Card title="verification_key.json" icon="file-check">
+    Compact verification key exported from `circuit_final.zkey`. Used by the Garaga CLI to generate the on-chain `Groth16VerifierV5` Cairo contract.
+  </Card>
+</CardGroup>
+
+<Info>
+  Artifacts are placed in `public/circuits-v5/` and served at `/circuits-v5/transaction.wasm` and `/circuits-v5/circuit_final.zkey`. They are fetched by the browser at proof-generation time.
+</Info>
+
+## Compilation pipeline
+
+The `compile.sh` script runs the full build from source to deployed artifacts in eight steps:
+
+<Steps>
+  <Step title="Install dependencies">
+    `npm install` fetches circomlib and snarkjs locally.
+  </Step>
+  <Step title="Compile the circuit">
+    `circom transaction.circom --r1cs --wasm --sym -o build/` produces the R1CS constraint system and the WASM witness generator.
+  </Step>
+  <Step title="Inspect constraint count">
+    `snarkjs r1cs info` confirms 24,632 non-linear constraints.
+  </Step>
+  <Step title="Download Powers of Tau">
+    Fetches `powersOfTau28_hez_final_15.ptau` — the phase 1 ceremony file from the Hermez trusted setup.
+  </Step>
+  <Step title="Groth16 phase 2 setup">
+    `snarkjs groth16 setup` binds the R1CS to the ptau file, producing `circuit_0000.zkey`.
+  </Step>
+  <Step title="Contribute to ceremony">
+    `snarkjs zkey contribute` adds entropy and produces `circuit_final.zkey`.
+  </Step>
+  <Step title="Export verification key">
+    `snarkjs zkey export verificationkey` writes `verification_key.json`.
+  </Step>
+  <Step title="Copy artifacts">
+    Copies `transaction.wasm`, `circuit_final.zkey`, and `verification_key.json` to `public/circuits-v5/`.
+  </Step>
+</Steps>
+
+```bash
+cd privacy/circuits-v5
+npm install
+bash compile.sh
+```
+
+After compilation, generate the on-chain verifier:
+
+```bash
+garaga gen --system groth16 --vk public/circuits-v5/verification_key.json
+cd contracts && scarb build
+```

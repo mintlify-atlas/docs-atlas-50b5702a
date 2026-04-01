@@ -1,80 +1,111 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Quick start"
+description: "Connect your StarkNet wallet, derive your privacy keys, and make your first shielded BTC deposit on Sable in under five minutes."
 ---
 
-## Get started in three steps
+## Prerequisites
 
-Get your documentation site running locally and make your first customization.
+Before you begin, make sure you have:
 
-### Step 1: Set up your local environment
+- A **StarkNet wallet** — [Argent X](https://argent.xyz) or [Braavos](https://braavos.app) are supported
+- **WBTC on StarkNet mainnet** — the pool accepts Wrapped BTC at address `0x03fe2b97c1fd336e750087d68b9b867997fd64a2661ff3ca5a7c771641e8e7ac`
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Info>
+  Sable runs exclusively on StarkNet mainnet. There is no testnet deployment. Minimum deposit is 0.00001 BTC (1,000 satoshis); maximum is 0.01 BTC (1,000,000 satoshis) per note.
+</Info>
 
-### Step 2: Deploy your changes
+## Steps
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+<Steps>
+  <Step title="Connect your wallet">
+    Navigate to the Sable app and click **Connect wallet** in the top navigation. Select Argent X or Braavos from the wallet list.
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    Once connected, your StarkNet address appears in the header. Sable reads your address but does not send any transaction at this stage.
+  </Step>
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+  <Step title="Derive your privacy keys">
+    Privacy key derivation is a one-time setup. Your spending and viewing keypair is deterministically derived from your wallet — the same wallet always produces the same keys.
 
-### Step 3: Go live
+    1. The app detects that no keypair exists for your session and displays the **Privacy Key Setup** screen.
+    2. Click **Sign to derive keys**.
+    3. Your wallet prompts you to sign a typed message (`sable-v2-derive-keys` in the `Sable V2` domain). This is **not** a transaction — it spends no gas and moves no funds.
+    4. The app derives your keypair client-side using Poseidon hashing on the signature components and stores the result in `localStorage`.
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    <Note>
+      Your private keys never leave your browser. The signature is used only as entropy for key derivation and is discarded immediately after.
+    </Note>
 
-## Next steps
+    After signing, the main pool interface appears, showing your **shielded balance** (initially 0) and **unspent notes** count.
+  </Step>
 
-Now that you have your docs running, explore these key features:
+  <Step title="Approve WBTC">
+    Before depositing, the pool contract needs an ERC-20 approval to pull your WBTC.
+
+    1. Select the **Deposit** tab.
+    2. Enter the amount in BTC (e.g. `0.001`).
+    3. Click **Shield BTC**.
+    4. The app automatically constructs and sends an `approve` call to the WBTC contract (`0x03fe2b97c1fd336e750087d68b9b867997fd64a2661ff3ca5a7c771641e8e7ac`) for the exact deposit amount. Your wallet prompts you to confirm this transaction.
+
+    <Warning>
+      Confirm only the approval transaction at this step. The deposit itself is submitted by the relayer in the next step — your wallet will not prompt again for the deposit.
+    </Warning>
+  </Step>
+
+  <Step title="Generate the ZK proof">
+    After approval, the app immediately begins generating your Groth16 ZK proof in the browser.
+
+    The status bar shows: **Generating ZK proof (~15s)...**
+
+    The proof is constructed from:
+    - Two dummy input notes (you have no existing shielded balance yet)
+    - One real output note encoding your deposit amount and spending pubkey
+    - One dummy output note
+
+    All computation happens client-side using `snarkjs` with the pre-loaded circuit artifacts (`transaction.wasm`, 14 MB `circuit_final.zkey`). No private data is sent to any server.
+
+    <Tip>
+      Proof generation takes approximately 10–15 seconds on a modern desktop browser. It may take longer on mobile devices.
+    </Tip>
+  </Step>
+
+  <Step title="Submit via relayer">
+    Once proving completes, the app automatically submits the transaction to the relayer API.
+
+    The relayer:
+    1. Verifies the proof structure
+    2. Calls `transact()` on the ShieldedPoolV5 contract (`0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343`) on your behalf
+    3. The pool pulls your approved WBTC, deposits it into the yield vault, and inserts your commitment into the depth-20 Merkle tree
+    4. A `NewCommitment` event is emitted with your encrypted note data
+
+    Your wallet address does **not** appear as the sender of the on-chain transaction — the relayer's address is used instead.
+
+    The status bar shows **Deposit complete!** when the transaction is confirmed.
+  </Step>
+
+  <Step title="View your shielded balance">
+    After the deposit confirms, the pool interface updates:
+
+    - **Shielded balance** shows your deposited amount in BTC
+    - **Unspent notes** count increments to 1
+    - The **Your shielded notes** panel lists your note with its leaf index and commitment prefix
+
+    Your note now carries vault shares, not raw WBTC — meaning your BTC is already earning yield inside the pool.
+  </Step>
+</Steps>
+
+## What's next?
 
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Transfer privately" icon="arrow-right-arrow-left" href="/privacy/deposit-transfer-withdraw">
+    Send BTC to another Sable user without revealing the sender, receiver, or amount on-chain.
+  </Card>
+  <Card title="Withdraw to a fresh address" icon="arrow-up-right-from-square" href="/privacy/deposit-transfer-withdraw">
+    Redeem your shielded note to any StarkNet address with no on-chain link to your original deposit.
+  </Card>
+  <Card title="How it works" icon="shield" href="/how-it-works">
+    Understand the full technical flow: UTXO model, commitment scheme, and privacy guarantees.
+  </Card>
+  <Card title="Note scanning" icon="magnifying-glass" href="/privacy/note-scanning">
+    Learn how to recover notes by scanning on-chain events with your viewing key.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

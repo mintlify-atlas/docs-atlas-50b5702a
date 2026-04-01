@@ -1,0 +1,211 @@
+---
+title: "DCA & CDP Strategies"
+description: "Two advanced Sable strategies — Mayer Multiple signal-driven DCA and a WBTC-backed collateralised debt position for additional yield."
+---
+
+Beyond the six primary ERC-4626 vaults, Sable provides two auxiliary strategies that require on-chain order management: a **dollar-cost averaging (DCA)** engine and a **collateralised debt position (CDP)** module. Both are accessible from the main app and integrate with the same WBTC/USDC token set used by the vaults.
+
+---
+
+## DCA — Dollar-Cost Averaging with Mayer Multiple
+
+**Risk: Low — Market Timing Automation**
+
+### What it does
+
+The DCA strategy automates periodic purchases of WBTC from USDC (or another sell token) using AVNU as the swap execution layer. What sets it apart from a naive time-based DCA is the **Mayer Multiple signal** sourced from the Pragma oracle — a market-relative indicator that adjusts the purchase size based on where BTC is trading relative to its 200-day moving average price.
+
+**Contract address:** `0x730f5de50171590132ff9238859d7eccbfa8359393f52083b3b88b397955e56`
+
+### Mayer Multiple Signal
+
+The Mayer Multiple is defined as:
+
+```
+Mayer Multiple = BTC Spot Price / BTC 200-Day TWAP
+```
+
+The DCA contract reads both values live from the Pragma oracle and applies a purchase size multiplier:
+
+| Mayer Multiple Band | Label | Buy Multiplier |
+|---|---|---|
+| < 0.8 | Very Cheap | 1.5× |
+| 0.8 – 1.0 | Below Average | 1.25× |
+| 1.0 – 1.5 | Normal | 1.0× |
+| 1.5 – 2.0 | Expensive | 0.75× |
+| ≥ 2.0 | Overheated | 0.5× |
+
+When BTC is cheap relative to its historical trend, the strategy automatically buys more. When BTC is expensive, it buys less. The base order size and schedule you configure are scaled by this multiplier at execution time.
+
+### Order Parameters
+
+| Parameter | Description |
+|---|---|
+| `sellToken` | Token to spend (USDC, USDT, ETH, STRK) |
+| `sellAmountPer` | Amount to sell per execution at 1× multiplier |
+| `frequency` | `daily` / `weekly` / `biweekly` / `monthly` |
+| `totalOrders` | Total number of executions before the order expires |
+| `smart` | Enable Mayer Multiple scaling (`true` / `false`) |
+
+For smart orders, the contract deposits 1.5× the total notional upfront to cover the maximum possible buy multiplier over all executions. Unspent funds are returned when the order completes or is cancelled.
+
+### Execution Flow
+
+```
+1. User approves sell token to DCA contract
+2. User calls create_order() with parameters above
+3. A keeper bot monitors next_execution timestamps
+4. When due, keeper calls execute_order():
+   a. Reads Mayer Multiple from Pragma oracle
+   b. Scales sell amount by multiplier
+   c. Calls AVNU router to swap sell token → WBTC
+   d. Delivers WBTC to user's wallet
+   e. Deducts keeper_fee_bps from swap proceeds
+5. Order repeats until totalOrders is reached or user cancels
+```
+
+<Info>
+  Keeper fees are denominated in basis points and can be read from `get_keeper_fee_bps()` on the DCA contract. The keeper fee is deducted from the WBTC received, not from the sell token.
+</Info>
+
+### Order Frequencies
+
+| Label | Seconds |
+|---|---|
+| Daily | 86,400 |
+| Weekly | 604,800 |
+| Bi-weekly | 1,209,600 |
+| Monthly | 2,592,000 |
+
+### When to use DCA
+
+<Accordion title="I want to accumulate BTC over time without watching the market">
+  A simple (non-smart) DCA order buys a fixed amount of WBTC at each interval. Set your frequency, total orders, and walk away.
+</Accordion>
+
+<Accordion title="I believe in mean-reversion and want to buy more when BTC is cheap">
+  Enable smart DCA. The Mayer Multiple signal will automatically scale up buys below the 200-day average and scale down when BTC is statistically expensive.
+</Accordion>
+
+<Accordion title="I want to cancel before all orders execute">
+  Call `cancel_order(orderId)` from the `/dca` UI. Unspent deposited funds are returned to your wallet immediately.
+</Accordion>
+
+---
+
+## CDP — Collateralised Debt Position
+
+**Risk: Medium — Active Debt Management Required**
+
+### What it does
+
+The CDP strategy lets you deposit WBTC as collateral through Sable's CDP contract, borrow USDC against it, and automatically deploy the borrowed USDC to earn additional stablecoin yield. Sable acts as a position manager on top of Nostra's CDP infrastructure.
+
+**Contract address:** `0x042f0f1cbb5ce44cc411f608d3c8295f3816ef7c3b6764cd6e46463efc7ca499`
+
+### Nostra Integration
+
+The CDP contract interacts with three Nostra components:
+
+| Constant | Address | Role |
+|---|---|---|
+| `CDP_MANAGER` | `0x073f6addc9339de9822cab4dac8c9431779c09077f02ba7bc36904ea342dd9eb` | Nostra CDP manager — manages collateral and debt positions |
+| `IWBTC_C` | `0x05b7d301fa769274f20e89222169c0fad4d846c366440afc160aafadd6f88f0c` | Interest-bearing WBTC collateral token |
+| `DUSDC` | `0x063d69ae657bd2f40337c39bf35a870ac27ddf91e6623c2f52529db4c1619a51` | Nostra debt USDC token (represents USDC owed) |
+
+### Position Mechanics
+
+```
+User deposits WBTC → CDP contract supplies to Nostra as iWBTC-c collateral
+                   → CDP contract borrows USDC as dUSDC debt
+                   → Borrowed USDC earns stablecoin yield (deployed externally)
+                   → Net yield = BTC collateral yield - USDC borrow cost + USDC deployment yield
+```
+
+Your position can be read via `get_position(address)` which returns:
+
+| Field | Description |
+|---|---|
+| `wbtc_collateral` | WBTC locked as collateral (sats) |
+| `usdc_debt` | USDC borrowed against collateral |
+| `health_factor_bps` | Health factor in basis points (10,000 = 100% healthy) |
+
+### Actions
+
+<Tabs>
+  <Tab title="Open / Add">
+    Call `deposit_and_borrow(wbtcAmount, usdcBorrowAmount)` via a multicall that:
+    1. Approves WBTC to the CDP contract.
+    2. Calls `deposit_and_borrow` — supplies WBTC as iWBTC-c collateral to Nostra and opens a dUSDC debt position.
+
+    The maximum borrow amount is bounded by `get_max_borrow(address)` which reads the current collateral value and LTV cap from Nostra.
+  </Tab>
+  <Tab title="Repay / Withdraw">
+    Call `repay_and_withdraw(usdcRepayAmount, wbtcWithdrawAmount)`:
+    - Partial repay: approve USDC to CDP contract, then repay and optionally withdraw collateral.
+    - Full repay: the UI uses a `uint256.MAX` approval to Nostra's `dUSDC.repay()` directly — this avoids the race condition where interest accrues between reading the exact debt amount and the transaction landing on-chain.
+  </Tab>
+  <Tab title="Close">
+    Call `close_position()` via the CDP contract. The contract reads the exact dUSDC debt atomically at execution time and repays it in full, then returns all WBTC collateral. Requires a USDC approval large enough to cover the outstanding debt plus any accrued interest.
+  </Tab>
+</Tabs>
+
+### Health Factor
+
+The health factor tracks the safety margin of your position. It falls as BTC price drops relative to your USDC debt:
+
+```
+Health Factor = (collateral_value_usd × liquidation_factor) / usdc_debt
+```
+
+<Warning>
+  If your health factor drops below 1.0 (10,000 bps), the Nostra CDP manager can liquidate your collateral to recover the debt. Monitor your position regularly and maintain a buffer above the minimum health factor, especially during volatile BTC price periods.
+</Warning>
+
+### When to use CDP
+
+<Accordion title="I want to maintain BTC exposure while accessing liquidity">
+  The CDP lets you borrow USDC without selling BTC. The borrowed USDC earns stablecoin yield, partially or fully offsetting the borrow cost.
+</Accordion>
+
+<Accordion title="I believe BTC will appreciate and want to leverage that view">
+  By borrowing USDC against BTC and redeploying it into yield-bearing instruments, you are effectively levered long on BTC with a partial hedge from the USDC yield. If BTC appreciates faster than the borrow cost, the position is net-positive.
+</Accordion>
+
+<Accordion title="I want to exit safely without getting liquidated">
+  Use the Close Position action — it reads the exact debt atomically, avoids interest accrual race conditions, and returns all collateral in a single multicall transaction.
+</Accordion>
+
+---
+
+## Stablecoin Vault
+
+**Risk: 1 — Low**
+
+For users who want to hold USDC and earn yield privately, Sable provides a separate stablecoin vault backed by the **Vesu RE7 USDC Core pool**.
+
+**Contract address:** `0x070fc554c4a9714646c5f53aea26611a70c529133a34c00f2b8f95fd2cba742d`
+
+| Field | Value |
+|---|---|
+| Underlying asset | USDC (`0x053c91253bc9682c04929ca02ed00b3e423f6710d2ee7e0d5ebb06f3ecf368a8`) |
+| Vesu pool | RE7 USDC Core (`0x03976cac265a12609934089004df458ea29c776d77da423c96dc761d09d24124`) |
+| Strategy type | `lending` |
+| Yield source | USDC supply APY in the RE7 USDC Core pool |
+
+This vault is not shown in the main vault stats page (it lives on the Privacy page) but integrates with Shielded Pools V4 stable denominations: 10 USDC, 25 USDC, 50 USDC, and 100 USDC fixed-denomination notes.
+
+<Tip>
+  The stablecoin vault is ideal for users who need to hold USDC in the privacy pool to service DeltaNeutral or CDP positions, or who simply want private stablecoin yield without BTC price exposure.
+</Tip>
+
+---
+
+<CardGroup cols={2}>
+  <Card title="Vault Strategies" icon="layer-group" href="/vaults/strategies">
+    Deep-dive into the six primary WBTC yield strategies and their risk mechanics.
+  </Card>
+  <Card title="Vaults Overview" icon="vault" href="/vaults/overview">
+    ERC-4626 standard, share mechanics, and how vault shares integrate with shielded notes.
+  </Card>
+</CardGroup>

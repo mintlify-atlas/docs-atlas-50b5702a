@@ -1,0 +1,228 @@
+---
+title: "ShieldedPoolV5"
+description: "Reference for the ShieldedPoolV5 Cairo contract — Sable's unified UTXO privacy pool with Groth16 proof verification, a depth-20 Merkle tree, and ERC-4626 yield integration."
+---
+
+`ShieldedPoolV5` is the core privacy contract of Sable V2. Every shielded operation — deposit, transfer, and withdrawal — goes through a single `transact()` entry point. The contract verifies a Groth16 ZK proof on-chain, updates the commitment tree, and optionally moves tokens through the underlying ERC-4626 vault.
+
+**Address:** `0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343`
+
+<Note>
+  All calls to `transact()` are submitted by the relayer (`0x0007...ef7`), not by user wallets. Users generate the ZK proof client-side; the relayer handles on-chain submission.
+</Note>
+
+---
+
+## State
+
+| Storage field | Type | Description |
+|---|---|---|
+| `next_index` | `u32` | Next leaf index in the commitment tree (max 1,048,576). |
+| `filled_subtrees` | `Map<u32, u256>` | Cached subtree hashes for incremental insertion. |
+| `roots` | `Map<u32, u256>` | Ring buffer of the last 30 Merkle roots. |
+| `current_root_index` | `u32` | Index of the most recently written root slot. |
+| `nullifier_hashes` | `Map<u256, bool>` | Spent note registry. `true` means the note is consumed. |
+| `asp_root` | `u256` | Current ASP compliance subset root. `0` when ASP is disabled. |
+| `asp_enabled` | `bool` | Whether ASP compliance checks are enforced. |
+| `total_vault_shares` | `u256` | Total ERC-4626 vault shares held by the pool. |
+| `min_deposit_amount` | `u256` | Minimum deposit in satoshis (1,000 sats). |
+| `max_deposit_amount` | `u256` | Maximum deposit in satoshis (1,000,000 sats). |
+| `is_paused` | `bool` | Emergency pause flag — blocks all `transact()` calls. |
+
+**Merkle tree parameters:**
+
+- Depth: **20** (supports up to 1,048,576 leaves)
+- Hash function: Poseidon BN254 (`poseidon_hash_2` from Garaga)
+- Root history: last **30** roots accepted (prevents stale-proof reverts)
+
+---
+
+## `transact()`
+
+The single entry point for all privacy operations. Whether you are depositing, transferring, or withdrawing, the call signature is identical. The `ext_amount` field encodes the direction and size of any public token movement.
+
+```cairo
+fn transact(
+    ref self: ContractState,
+    proof_with_hints: Span<felt252>,
+    depositor: ContractAddress,
+    recipient: ContractAddress,
+    relayer: ContractAddress,
+    fee: u256,
+    ext_amount: u256,
+    ext_data_hash: u256,
+    encrypted_output_0: Span<felt252>,
+    encrypted_output_1: Span<felt252>,
+    ephemeral_pubkey_0: u256,
+    ephemeral_pubkey_1: u256,
+)
+```
+
+### Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `proof_with_hints` | `Span<felt252>` | Groth16 BN254 proof serialized in Garaga calldata format, including Pedersen hints for on-chain verification. |
+| `depositor` | `ContractAddress` | Address that pre-approved WBTC for a deposit. Ignored for transfers and withdrawals. |
+| `recipient` | `ContractAddress` | Address that receives WBTC on withdrawal. Ignored for deposits and transfers. |
+| `relayer` | `ContractAddress` | Address that receives the relayer fee in WBTC. |
+| `fee` | `u256` | Relayer fee in satoshis, deducted from any withdrawal amount. |
+| `ext_amount` | `u256` | Encodes the public token delta. Positive values (< `MAX_EXT_AMOUNT`) mean deposit; values near `FIELD_SIZE` encode a negative withdrawal amount. Zero means shielded transfer. |
+| `ext_data_hash` | `u256` | Poseidon hash of all external call data — binds the proof to these exact parameters, preventing frontrunning. |
+| `encrypted_output_0` | `Span<felt252>` | NaCl-encrypted note data for the first output commitment. Emitted in the `NewCommitment` event. |
+| `encrypted_output_1` | `Span<felt252>` | NaCl-encrypted note data for the second output commitment. |
+| `ephemeral_pubkey_0` | `u256` | Ephemeral X25519 public key used to encrypt `encrypted_output_0`. Required for recipient trial decryption. |
+| `ephemeral_pubkey_1` | `u256` | Ephemeral X25519 public key for `encrypted_output_1`. |
+
+### Public signals extracted from the proof
+
+The Groth16 verifier returns 8 public signals. `transact()` reads them in order:
+
+| Index | Signal | Description |
+|---|---|---|
+| 0 | `in_nullifier_0` | Nullifier of the first input note being spent. |
+| 1 | `in_nullifier_1` | Nullifier of the second input note (dummy for deposits). |
+| 2 | `out_commitment_0` | Commitment of the first output note. |
+| 3 | `out_commitment_1` | Commitment of the second output note (change or dummy). |
+| 4 | `proof_root` | Merkle root the prover used — must be in the last 30 roots. |
+| 5 | `proof_subset_root` | ASP subset root — must match `asp_root` when ASP is enabled. |
+| 6 | `proof_public_amount` | Computed from `ext_amount` and `fee`; must match the on-chain calculation. |
+| 7 | `proof_ext_data_hash` | Must match the `ext_data_hash` argument exactly. |
+
+### Validation sequence
+
+`transact()` performs the following checks before modifying state. Any failure reverts the call.
+
+1. **Pause check** — reverts with `'Pool: paused'` if `is_paused` is `true`.
+2. **Proof verification** — calls `Groth16VerifierV5.verify_groth16_proof_bn254()`. Reverts with `'Pool: invalid proof'` if verification fails.
+3. **Signal count** — asserts `public_signals.len() >= 8`.
+4. **Ext data hash** — `proof_ext_data_hash == ext_data_hash`. Binds the proof to the submitted call data.
+5. **Public amount** — `proof_public_amount == _calculate_public_amount(ext_amount, fee)`.
+6. **Known root** — `proof_root` must appear in the ring buffer of the last 30 roots.
+7. **ASP root** (when enabled) — `proof_subset_root == asp_root`.
+8. **Nullifier 0 not spent** — reverts with `'Pool: nullifier 0 spent'`.
+9. **Nullifier 1 not spent** — reverts with `'Pool: nullifier 1 spent'`.
+10. **No duplicate nullifiers** — `in_nullifier_0 != in_nullifier_1`.
+
+### State changes on success
+
+After all checks pass:
+
+1. Both nullifiers are written to `nullifier_hashes` (marked spent).
+2. If `is_deposit`: WBTC is pulled from `depositor` via `transferFrom`, deposited into the ERC-4626 vault, and vault shares are credited to the pool.
+3. If `is_withdrawal`: the pool redeems the required vault shares, sends `sats_amount` WBTC to `recipient`, and pays `fee` to `relayer`.
+4. `out_commitment_0` is inserted into the Merkle tree; the leaf index is returned as `idx0`.
+5. `out_commitment_1` is inserted; leaf index returned as `idx1`.
+6. Four events are emitted (see [Events](#events) below).
+
+### Deposit limits
+
+```cairo
+const min_deposit_amount: u256 = 1_000;      // 1,000 sats (0.00001 BTC)
+const max_deposit_amount: u256 = 1_000_000;  // 1,000,000 sats (0.01 BTC)
+```
+
+Deposits outside this range revert with `'Pool: below min deposit'` or `'Pool: exceeds max deposit'`.
+
+### Gas
+
+Each `transact()` call costs approximately **34M Sierra gas**, dominated by the Groth16 BN254 on-chain verification step inside `Groth16VerifierV5`.
+
+---
+
+## Read functions
+
+```cairo
+fn get_last_root(self: @ContractState) -> u256
+```
+Returns the most recently committed Merkle root. Use this when constructing a proof — any of the last 30 roots will be accepted.
+
+```cairo
+fn get_next_index(self: @ContractState) -> u32
+```
+Returns the next available leaf slot. Useful for pre-computing the insertion index of a pending commitment.
+
+```cairo
+fn is_spent(self: @ContractState, nullifier_hash: u256) -> bool
+```
+Returns `true` if the nullifier has been consumed. Use this to verify that a note has not already been spent before generating a proof.
+
+```cairo
+fn total_vault_shares(self: @ContractState) -> u256
+fn total_pool_assets(self: @ContractState) -> u256
+```
+`total_vault_shares` returns the raw ERC-4626 share balance. `total_pool_assets` converts shares to their current WBTC equivalent (idle WBTC + redeemable vault shares).
+
+```cairo
+fn asp_root(self: @ContractState) -> u256
+fn is_asp_enabled(self: @ContractState) -> bool
+```
+Returns the current ASP compliance root and whether the enforcement flag is set.
+
+```cairo
+fn max_deposit_amount(self: @ContractState) -> u256
+fn min_deposit_amount(self: @ContractState) -> u256
+```
+Returns current deposit limits in satoshis.
+
+---
+
+## Events
+
+### `NewCommitment`
+
+Emitted for each of the two output commitments inserted into the tree.
+
+```cairo
+pub struct NewCommitmentEvent {
+    #[key]
+    pub commitment: u256,       // The inserted leaf value
+    pub leaf_index: u32,        // Position in the Merkle tree
+    pub encrypted_output: Span<felt252>,  // NaCl-encrypted note data
+    pub ephemeral_pubkey: u256, // X25519 ephemeral key for ECDH decryption
+}
+```
+
+Recipients scan these events and attempt trial decryption using their viewing key to discover incoming notes.
+
+### `NewNullifier`
+
+Emitted for each of the two input nullifiers consumed by a `transact()` call.
+
+```cairo
+pub struct NewNullifierEvent {
+    #[key]
+    pub nullifier: u256,
+}
+```
+
+---
+
+## Curator functions
+
+These functions are restricted to the contract owner (curator address).
+
+| Function | Description |
+|---|---|
+| `set_asp_root(root)` | Publish a new ASP compliance subset root. |
+| `set_asp_enabled(enabled)` | Enable or disable ASP enforcement. |
+| `set_verifier(verifier)` | Rotate the Groth16 verifier contract. |
+| `set_max_deposit(amount)` | Update the per-transaction deposit ceiling. |
+| `set_min_deposit(amount)` | Update the per-transaction deposit floor. |
+| `pause()` / `unpause()` | Emergency pause / resume all `transact()` calls. |
+| `upgrade(new_class_hash)` | Upgrade the contract to a new Cairo class hash. |
+| `emergency_withdraw(recipient)` | Redeem all vault shares and sweep WBTC to `recipient`. |
+
+<Warning>
+  `emergency_withdraw` redeems every vault share held by the pool and sends all WBTC to the specified address. This is a last-resort operation that empties the pool.
+</Warning>
+
+---
+
+## External contract calls
+
+| Contract | Interface | Called when |
+|---|---|---|
+| `Groth16VerifierV5` | `IGroth16Verifier` | Every `transact()` — proof verification |
+| ERC-4626 vault (Sentinel) | `IERC4626` | Deposit: `vault.deposit(sats, this)` · Withdrawal: `vault.redeem(shares, this, this)` |
+| WBTC (ERC-20) | `IERC20` | Deposit: `wbtc.transfer_from(depositor, this, amount)` · Withdrawal: `wbtc.transfer(recipient, payout)` |

@@ -1,0 +1,176 @@
+---
+title: "System Overview"
+description: "High-level architecture of Sable V2: the privacy engine, Next.js frontend, StarkNet contracts, and external protocols."
+---
+
+Sable V2 is a UTXO privacy pool for BTC yield on StarkNet. Every privacy operation is a Groth16-proven 2-in-2-out transaction processed client-side and submitted to StarkNet via a relayer. The system is composed of three layers: the user browser, the StarkNet contracts, and external DeFi protocols.
+
+## Architecture diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                          USER BROWSER                                   │
+│                                                                         │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │                    PRIVACY ENGINE (Client-Side)                 │    │
+│  │                                                                 │    │
+│  │  keypair.ts ─── Derive keys from wallet signature (Umbra)      │    │
+│  │  utxo.ts ────── UTXO note: Poseidon(Poseidon(amt, pk), blind) │    │
+│  │  merkle.ts ──── Incremental Merkle tree (depth 20)             │    │
+│  │  prover.ts ──── snarkjs Groth16 proof generation (~15s)        │    │
+│  │  calldata.ts ── Garaga BN254 calldata for on-chain verify      │    │
+│  │  scanner.ts ─── Trial decryption of NewCommitment events       │    │
+│  │  stealth.ts ─── ECDH stealth address lookup + encryption       │    │
+│  │  assoc.ts ───── ASP subset tree building                       │    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│                                                                         │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │                    NEXT.JS FRONTEND (React 19)                  │    │
+│  │  /privacy ─── UTXO deposit/transfer/withdraw + key setup       │    │
+│  │  /vault/* ─── 6 ERC-4626 yield strategies (from V1)            │    │
+│  │  /cdp, /dca, /stake, /bridge, /portfolio (from V1)             │    │
+│  └──────────────────────────┬──────────────────────────────────────┘    │
+└─────────────────────────────┼──────────────────────────────────────────┘
+                              │
+┌─────────────────────────────┼──────────────────────────────────────────┐
+│                   STARKNET MAINNET                                      │
+│                              │                                          │
+│  ┌───────────────────────────┼───────────────────────────────────────┐  │
+│  │              V2 PRIVACY CONTRACTS (NEW)                           │  │
+│  │                                                                   │  │
+│  │  ShieldedPoolV5 ──── Unified transact() function                 │  │
+│  │    • 2-in-2-out UTXO with Groth16 proof verification             │  │
+│  │    • Depth-20 incremental Merkle tree (1M deposits)              │  │
+│  │    • Vault share integration (yield while shielded)              │  │
+│  │    • ASP root check (optional compliance)                        │  │
+│  │    • Encrypted note delivery via NewCommitment events            │  │
+│  │                                                                   │  │
+│  │  Groth16VerifierV5 ── Garaga BN254 on-chain verifier             │  │
+│  │    • 8 public signals (4 outputs + 4 inputs)                     │  │
+│  │    • ~34M Sierra gas per verification                            │  │
+│  │                                                                   │  │
+│  │  StealthRegistry ──── Privacy key registration                   │  │
+│  │    • Maps address → (spending_pubkey, viewing_pubkey)            │  │
+│  │                                                                   │  │
+│  │  ASPRegistry ───────── Association set root management           │  │
+│  │    • Owner publishes approved deposit subset roots               │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │              V1 VAULT CONTRACTS (Unchanged)                       │  │
+│  │  Sentinel · Citadel · Trident · DeltaNeutral · Turbo · Apex      │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │              EXTERNAL PROTOCOLS                                   │  │
+│  │  Vesu · Ekubo · Endur · Nostra · AVNU · Pragma · Garaga          │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+## Layers
+
+### Privacy engine (browser)
+
+All cryptographic operations execute entirely in the user's browser. No private key material or note data is ever sent to a server.
+
+<CardGroup cols={2}>
+  <Card title="keypair.ts" icon="key">
+    Derives spending and viewing keys from a deterministic wallet signature using Poseidon hashing and NaCl X25519.
+  </Card>
+  <Card title="utxo.ts" icon="coins">
+    Creates and manages UTXO notes. Computes Poseidon commitments and nullifiers, and serialises notes to localStorage.
+  </Card>
+  <Card title="merkle.ts" icon="sitemap">
+    Builds and queries the incremental Poseidon Merkle tree (depth 20) from on-chain `NewCommitment` events.
+  </Card>
+  <Card title="prover.ts" icon="shield-check">
+    Runs the snarkjs Groth16 full-prove against the compiled `transaction.wasm` and `circuit_final.zkey` artifacts (~10–15 s).
+  </Card>
+  <Card title="calldata.ts" icon="code">
+    Converts the snarkjs proof into Garaga BN254 calldata accepted by `Groth16VerifierV5` on-chain.
+  </Card>
+  <Card title="scanner.ts" icon="magnifying-glass">
+    Scans `NewCommitment` events and trial-decrypts each one with the user's viewing key to discover incoming notes.
+  </Card>
+  <Card title="stealth.ts" icon="eye-slash">
+    Looks up recipient keys from `StealthRegistry` and constructs ECDH-encrypted note payloads.
+  </Card>
+  <Card title="assoc.ts" icon="list-check">
+    Builds the ASP subset Merkle tree from the approved commitment list published by the Association Set Provider.
+  </Card>
+</CardGroup>
+
+### Next.js frontend
+
+| Route | Purpose |
+|-------|---------|
+| `/privacy` | UTXO deposit, transfer, and withdrawal UI; one-time key setup |
+| `/vault/*` | Six ERC-4626 yield strategies inherited from V1 |
+| `/cdp`, `/dca`, `/stake`, `/bridge`, `/portfolio` | V1 DeFi features |
+
+### StarkNet contracts
+
+| Contract | Address | Purpose |
+|----------|---------|---------|
+| **ShieldedPoolV5** | `0x0a8b17a3dab4f3721457c53f0c77a50feffed4c3439d786a9e6931787727343` | Unified UTXO privacy pool |
+| **Groth16VerifierV5** | `0x4d9b64950154d0287290c17ecd9b32e145b097f907685a1594692acf2d5e60e` | On-chain Groth16 verifier |
+| **StealthRegistry** | `0x4d92ec179fb61372b5cce17600bb9730d4672138dd89297fa7b55bb570bc01c` | Privacy key registry |
+| **ASPRegistry** | `0x28710c0f81594d75e3a4ed46ce13a151a03f1e37618245db2ed7e590e4446a2` | Compliance root store |
+
+**V1 vault contracts** (Sentinel, Citadel, Trident, DeltaNeutral, Turbo, Apex) remain deployed and unchanged. `ShieldedPoolV5` wraps the Sentinel vault by default, depositing WBTC into ERC-4626 on behalf of shielded note holders.
+
+### External protocols
+
+Vesu, Ekubo, Endur, and Nostra provide BTC yield strategies. AVNU powers private swaps. Pragma supplies price oracles. Garaga provides the BN254 Groth16 verifier generator used to produce `Groth16VerifierV5`.
+
+## Transaction data flow
+
+<Steps>
+  <Step title="Key setup (one-time)">
+    The user signs a deterministic SNIP-12 message with their Starknet wallet. `keypair.ts` hashes the signature components with Poseidon to derive `spendingPrivkey` and a NaCl `viewingPrivkey`. The corresponding public keys are registered in `StealthRegistry`.
+  </Step>
+  <Step title="Client-side proof generation">
+    `utxo.ts` creates output notes and computes Poseidon commitments. `merkle.ts` builds the state tree from on-chain events and generates Merkle proofs. `prover.ts` runs `snarkjs.groth16.fullProve` in the browser (~10–15 seconds) using the 2.1 MB WASM circuit and 14 MB proving key.
+  </Step>
+  <Step title="Calldata encoding">
+    `calldata.ts` calls Garaga's `getGroth16CallData` to convert the snarkjs proof objects into the `Span<felt252>` format expected by `Groth16VerifierV5`. Note ciphertext and ephemeral public keys are included for on-chain event delivery.
+  </Step>
+  <Step title="Relayer submission">
+    The browser sends the encoded calldata to `/api/relayer/transact`. The relayer holds a funded Starknet account and calls `ShieldedPoolV5.transact()` on the user's behalf, paying gas. The user's address never appears as the transaction sender.
+  </Step>
+  <Step title="On-chain execution">
+    `ShieldedPoolV5` verifies the Groth16 proof, checks nullifiers, processes any deposit or withdrawal, inserts both output commitments into the depth-20 Merkle tree, and emits two `NewCommitment` events containing the encrypted note data and ephemeral public keys.
+  </Step>
+  <Step title="Note scanning">
+    Any user can scan `NewCommitment` events. `scanner.ts` uses each recipient's `viewingPrivkey` plus the event's `ephemeralPubkey` to trial-decrypt. A matching decryption reveals the note's amount and blinding, which are verified by recomputing the commitment.
+  </Step>
+</Steps>
+
+### Relayer role
+
+<Note>
+The relayer provides gas sponsorship only. It cannot learn which notes are being spent, what amounts are involved, or who the recipient is — all sensitive data is either in the ZK proof's private inputs or encrypted with NaCl.
+</Note>
+
+The relayer:
+
+- Receives the pre-encoded `proof_with_hints`, `ext_amount`, `ext_data_hash`, and encrypted outputs from the browser.
+- Calls `ShieldedPoolV5.transact()` with those parameters.
+- Collects a small fee denominated in WBTC, included in `ext_amount` and enforced by the circuit's value-conservation constraint.
+
+## Tech stack
+
+| Layer | Technology | Version |
+|-------|-----------|---------|
+| Framework | Next.js (Turbopack) | 16.1.6 |
+| UI | React | 19.2.3 |
+| Styling | Tailwind CSS | 4.x |
+| Smart contracts | Cairo (Scarb) | 2.13.1 |
+| ZK circuit | Circom | 2.1.9 |
+| Proving system | Groth16 (snarkjs) | 0.7.6 |
+| On-chain verifier | Garaga BN254 | 1.1.0 |
+| Blockchain | StarkNet Mainnet | — |
+| StarkNet client | starknet.js | 8.9.2 |
+| Wallet | @starknet-react/core | 5.0.3 |
+| Note encryption | tweetnacl (X25519-XSalsa20-Poly1305) | 1.0.3 |

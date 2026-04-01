@@ -1,0 +1,91 @@
+---
+title: "Development setup"
+description: "Install dependencies and run Sable locally — from cloning the repo to starting the Turbopack dev server."
+---
+
+## Prerequisites
+
+Before you clone the repo, make sure the following tools are installed.
+
+| Tool | Version | Purpose |
+|---|---|---|
+| Node.js | 20+ | JavaScript runtime and package manager |
+| Rust + Cargo | stable | Required to compile the circom binary |
+| Python | 3.10+ | Required for the garaga CLI |
+| Scarb | 2.13+ | Cairo package manager and contract compiler |
+
+<Info>
+  You only need Rust, Python, and Scarb if you plan to recompile the ZK circuit or Cairo contracts. To run the app and generate proofs locally, Node.js is sufficient.
+</Info>
+
+## Installation
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/collinsville22/sablev2.git
+    cd sablev2
+    ```
+  </Step>
+  <Step title="Install Node.js dependencies">
+    ```bash
+    npm install
+    ```
+
+    This installs all runtime and development dependencies, including Next.js, starknet.js, snarkjs, and garaga.
+  </Step>
+  <Step title="Create your environment file">
+    Copy the variables below into `.env.local` at the project root. See [Environment variables](/development/environment) for a description of each one.
+
+    ```bash
+    CURATOR_PRIVATE_KEY=0x...
+    CURATOR_ADDRESS=0x...
+    NEXT_PUBLIC_STARKNET_RPC=https://rpc.starknet.lava.build
+    ```
+  </Step>
+</Steps>
+
+## Running the app
+
+### Development server
+
+```bash
+npm run dev
+```
+
+Starts the Next.js development server with **Turbopack**, the Rust-based bundler that replaces webpack. Turbopack delivers significantly faster cold starts and incremental rebuilds compared to the webpack-based dev server, which matters when working with large dependencies like snarkjs.
+
+The app is available at `http://localhost:3000`.
+
+<Note>
+  `snarkjs` and `circomlibjs` are declared as `serverExternalPackages` in `next.config.ts`, so they are not bundled by Turbopack and run as native Node.js modules. This avoids browser-incompatible Node.js APIs surfacing during the build. The `worker_threads` module is additionally stubbed out via a Turbopack alias.
+</Note>
+
+### Production build
+
+```bash
+npm run build
+```
+
+Compiles and optimizes the application for production. Run this before deploying or testing the production output locally.
+
+### Production server
+
+```bash
+npm start
+```
+
+Starts the Next.js production server after a successful `npm run build`.
+
+## Key dependencies
+
+| Package | Version | Role |
+|---|---|---|
+| `next` | 16.1.6 | Full-stack React framework (App Router + API routes) |
+| `react` | 19.2.3 | UI rendering |
+| `starknet` | 8.1.2 | StarkNet JSON-RPC client and transaction signing |
+| `snarkjs` | 0.7.6 | Client-side Groth16 proof generation |
+| `circomlibjs` | 0.1.7 | Poseidon hash implementation (note commitments, nullifiers) |
+| `garaga` | 1.0.1 | BN254 calldata formatting for on-chain Groth16 verification |
+| `tweetnacl` | 1.0.3 | X25519-XSalsa20-Poly1305 encryption for note delivery |
+| `@starknet-react/core` | 5.0.3 | React hooks for wallet connection and contract interaction |

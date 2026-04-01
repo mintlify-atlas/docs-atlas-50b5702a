@@ -1,0 +1,66 @@
+---
+title: "Introduction"
+description: "Sable is a private BTC yield protocol on StarkNet. Shield your Bitcoin in a UTXO privacy pool, earn yield while your funds are hidden, and transfer or withdraw with no on-chain link to your deposit."
+---
+
+## What is Sable?
+
+Sable is a private Bitcoin yield protocol built on StarkNet L2. It combines a UTXO privacy pool with ERC-4626 yield strategies, letting you deposit WBTC, earn yield, and withdraw or transfer privately — all without revealing which deposit belongs to which withdrawal.
+
+At its core, Sable V2 is the first UTXO Privacy Pool on StarkNet. Unlike fixed-denomination mixers, it supports variable amounts, shielded transfers between users, and optional compliance proofs — backed by Groth16 ZK proofs verified on-chain using Garaga.
+
+## Who is Sable for?
+
+- **BTC holders** who want to earn yield without exposing their full on-chain activity
+- **Privacy-conscious users** who need deposit-withdrawal unlinkability with a large anonymity set
+- **Compliance-aware institutions** who require provable membership in an approved deposit set without identity disclosure
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="UTXO privacy pool" icon="circle-nodes">
+    Every operation is a 2-in-2-out transaction. Split, merge, and transfer notes freely with variable amounts — no fixed denominations required.
+  </Card>
+  <Card title="Yield-bearing shielded notes" icon="chart-line">
+    Notes carry ERC-4626 vault shares, not raw satoshis. Your BTC accrues yield automatically while it remains hidden in the pool.
+  </Card>
+  <Card title="Association set compliance" icon="check-double">
+    Based on Vitalik Buterin's 2023 Privacy Pools paper. A dual Merkle proof shows your deposit belongs to a compliance-approved subset — without revealing which deposit is yours.
+  </Card>
+  <Card title="Stealth addresses" icon="eye-slash">
+    Recipients register a spending and viewing keypair on-chain. Senders encrypt note data using ECDH on the Stark curve. Recipients trial-decrypt `NewCommitment` events to discover incoming notes privately.
+  </Card>
+  <Card title="Relayer submission" icon="user-secret">
+    A relayer submits all transactions on-chain. Your wallet address never appears as the transaction sender, breaking the link between your identity and your pool activity.
+  </Card>
+  <Card title="1M+ anonymity set" icon="users">
+    A single depth-20 Merkle tree holds over 1,048,576 deposits in one unified pool — far larger than per-denomination or per-vault sharding.
+  </Card>
+</CardGroup>
+
+## V1 vs V2
+
+Sable V1 was a fixed-denomination mixer (Tornado Cash style) submitted to the Re{define} hackathon. V2 is a complete redesign of the privacy layer.
+
+| Feature | V1 (Re\{define\}) | V2 (current) |
+|---|---|---|
+| **Privacy model** | Tornado Cash (fixed denomination) | UTXO (variable amounts, 2-in-2-out) |
+| **Shielded transfers** | Not possible | Yes — send BTC privately between users |
+| **Anonymity set** | 1,024 per pool, split across 16 pools | 1,048,576 in a single unified pool |
+| **Compliance** | None | Association sets (Buterin et al. 2023) |
+| **Note delivery** | localStorage only | Encrypted events + stealth addresses (ECDH) |
+| **Circuit** | Withdrawal-only (7 public inputs) | 2-in-2-out transaction (8 public signals) |
+| **Tree depth** | 10 | 20 |
+| **Batch system** | Deploy batches of 3/5/7 | Eliminated — direct vault integration |
+| **Note structure** | `Poseidon(nullifier, secret)` | `Poseidon(Poseidon(amount, pubkey), blinding)` |
+
+## Explore further
+
+<CardGroup cols={2}>
+  <Card title="Quick start" icon="rocket" href="/quickstart">
+    Connect your wallet, derive privacy keys, and make your first shielded deposit.
+  </Card>
+  <Card title="Privacy pool overview" icon="lock" href="/privacy/overview">
+    Detailed guide to deposits, transfers, withdrawals, and note scanning.
+  </Card>
+</CardGroup>

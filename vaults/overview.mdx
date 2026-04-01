@@ -1,0 +1,127 @@
+---
+title: "Yield Vaults Overview"
+description: "ERC-4626 yield vaults on StarkNet — earn BTC-denominated yield while your funds stay shielded inside the Sable privacy pool."
+---
+
+## What are Yield Vaults?
+
+Sable's yield vaults are ERC-4626 tokenised vaults deployed on StarkNet Mainnet. Each vault accepts WBTC deposits, routes them through one or more yield strategies across StarkNet DeFi protocols, and returns **vault shares** that accrue value as the underlying yield compounds.
+
+There are six primary WBTC vaults (Sentinel through Apex) plus two specialised strategies — DCA and CDP — and a USDC stablecoin vault. Together they form the yield layer that powers Sable's privacy pool.
+
+<Note>
+  All vault contracts are open-source Cairo 2.13 implementations. The underlying privacy layer (ShieldedPoolV5) interacts with these vaults directly; users never need to call the vault contracts manually when using the privacy UI.
+</Note>
+
+## ERC-4626: Shares Accrue Value Automatically
+
+Every vault implements the ERC-4626 standard. When you deposit WBTC you receive **shares** (`yvBTC-*`). The vault continuously deploys its assets into the active strategy. As yield accumulates, `total_assets` grows while `total_supply` (share count) stays the same, so each share is redeemable for more WBTC over time.
+
+```cairo
+// Share price grows as total_assets increases
+fn convert_to_assets(shares: u256) -> u256 {
+    (shares * total_assets_managed) / total_supply
+}
+```
+
+Key ERC-4626 entry points:
+
+| Function | Description |
+|---|---|
+| `deposit(assets, receiver)` | Deposit WBTC, receive shares |
+| `withdraw(assets, receiver, owner)` | Redeem WBTC by specifying asset amount |
+| `redeem(shares, receiver, owner)` | Redeem WBTC by specifying share amount |
+| `convert_to_assets(shares)` | Preview current share price |
+| `preview_deposit(assets)` | Estimate shares for a given deposit |
+| `total_assets()` | Current WBTC under management |
+
+## Vault Shares Inside Shielded Notes
+
+When you deposit through the [Privacy Pool](/privacy), your WBTC is routed into a vault and the resulting **shares** — not raw sats — are encoded into your shielded UTXO note:
+
+```
+commitment = Poseidon(Poseidon(shares, pubkey), blinding)
+```
+
+This means your note's value grows automatically while funds are shielded. When you withdraw, the pool redeems the shares from the vault and sends the corresponding WBTC (plus all accrued yield) to your chosen address. You never need to manually harvest or compound.
+
+<Info>
+  Because notes carry shares rather than a fixed sat amount, a note that encoded 1,000,000 shares at deposit might be redeemable for 1,050,000 sats six months later — purely from yield.
+</Info>
+
+## The Six Primary Vault Strategies
+
+| Vault | Strategy | Risk | External Protocols |
+|---|---|---|---|
+| **Sentinel** | Pure WBTC lending | 1 — Low | Vesu PRIME |
+| **Citadel** | Staked BTC + collateral supply | 2 — Low-Med | Endur, Vesu Re7 xBTC |
+| **Trident** | Looped BTC staking (3× leverage) | 3 — Medium | Endur, Vesu Re7 xBTC |
+| **DeltaNeutral** | WBTC collateral → borrow USDC → deploy yield | 4 — Med-High | Vesu Re7 xBTC, Vesu PRIME |
+| **Turbo** | WBTC leverage loop via AVNU (3× loop) | 5 — High | Vesu Re7 xBTC, AVNU |
+| **Apex** | Multi-strategy: lending + LP + staking | 5 — High | Vesu, Ekubo, Endur |
+
+<Warning>
+  Risk levels 4 and 5 involve borrowing and leverage. A significant drop in BTC price can trigger liquidation of the vault's collateral positions. Only deposit what you are comfortable leaving exposed to these strategies.
+</Warning>
+
+## Contract Addresses
+
+All vault contracts share the same ERC-4626 interface and class hash `0x3c755fb30eae32c0f98cb2cd85f65dfa7ff384b356dd5069e3e519afe47ec2a`.
+
+| Vault | StarkNet Mainnet Address |
+|---|---|
+| Sentinel | `0x04ec7fdb1679450fb88eae9facc439a46be4ddeba628211e269a7467f6e0971b` |
+| Citadel | `0x077ad8d0fe4b946cedc02eb8eb61a64e85bcde802a83e879e8c68fed8b9b130e` |
+| Trident | `0x058aadc9db62700de03d89a7c8f2952851d94e75f854cc6a340ef92d00cd3fb8` |
+| DeltaNeutral | `0x06c8779ee7ed14b35ac5c6eae5dc721cc3e8104a65ffef4b5252babc407a1012` |
+| Turbo | `0x05f3d02005027296ccfb90574544b941d9ddc55c673e6fe0e92cb6f07e68d1f7` |
+| Apex | `0x071eb7fc3a912c0ee85b1dc795e29fd77ff4203a33384a1171dd4fcb7c7b3df9` |
+| DCA | `0x730f5de50171590132ff9238859d7eccbfa8359393f52083b3b88b397955e56` |
+| CDP | `0x042f0f1cbb5ce44cc411f608d3c8295f3816ef7c3b6764cd6e46463efc7ca499` |
+| Stablecoin Vault | `0x070fc554c4a9714646c5f53aea26611a70c529133a34c00f2b8f95fd2cba742d` |
+
+You can verify each contract on [Voyager](https://voyager.online) or [Starkscan](https://starkscan.co).
+
+## UI Routes
+
+The vault interfaces are accessible at the following Next.js routes:
+
+| Route | Description |
+|---|---|
+| `/vault/sentinel` | Sentinel — pure WBTC lending |
+| `/vault/citadel` | Citadel — staked BTC + Vesu supply |
+| `/vault/trident` | Trident — looped BTC staking |
+| `/vault/delta-neutral` | Delta Neutral — BTC/USDC yield spread |
+| `/vault/turbo` | Turbo — WBTC leverage loop |
+| `/vault/apex` | Apex — multi-strategy |
+| `/dca` | DCA — Mayer Multiple dollar-cost averaging |
+| `/cdp` | CDP — WBTC collateral → borrow USDC |
+
+## Live APY Data
+
+APYs are fetched in real-time from two sources:
+
+- **Vesu API** — supply APY, borrow APR, BTCFi STRK reward rates, utilisation, and liquidation factors for each lending pool.
+- **DefiLlama** — pool APYs for Endur (WBTC staking), Ekubo (LP fees), and historical chart data.
+
+The `DEFILLAMA_POOL_IDS` constants map each strategy component to its tracked pool ID:
+
+```typescript
+EKUBO_WBTC_ETH:  "d7fd5fb4-df43-4070-9936-0fd6f4ef838c"
+EKUBO_USDC_WBTC: "cbe54b27-0445-421f-836c-8cfe66417839"
+NOSTRA_WBTC:     "5b32abf1-deaf-4c98-9afc-8a1934632ed3"
+ENDUR_WBTC:      "867e3e6b-4ebb-46fd-92d5-4d4afbf28553"
+```
+
+Vault data refreshes every 60 seconds via the `useVaults` hook.
+
+## Learn More
+
+<CardGroup cols={2}>
+  <Card title="Vault Strategies" icon="layer-group" href="/vaults/strategies">
+    Deep-dive into each of the six primary WBTC yield strategies — risk mechanics, protocol dependencies, and leverage parameters.
+  </Card>
+  <Card title="DCA & CDP Strategies" icon="arrows-rotate" href="/vaults/dca-cdp">
+    The Mayer Multiple DCA strategy and the WBTC collateralised debt position — when and how to use each.
+  </Card>
+</CardGroup>
